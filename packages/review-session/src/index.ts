@@ -66,3 +66,4 @@ export {
   type ReviewScope,
   type ScopeInput,
 } from "./scope.ts";
+export { matchPriorFindings, similarity, MATCH_LINE_WINDOW } from "./match.ts";

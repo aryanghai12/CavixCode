@@ -212,7 +212,7 @@ test("the reported bug: fixing ONE of two findings does not hand out a green pas
 
   // The fix is acknowledged too. A reviewer that only ever lists what is still
   // wrong is one people stop reading.
-  assert.match(body, /Cleared by this push/);
+  assert.match(body, /Resolved since the last review/);
   assert.match(body, /SQL injection/);
 });
 
@@ -241,7 +241,8 @@ test("a carried finding clears once the code it points at is actually fixed", as
   assert.equal(out.resolvedCount, 1);
   assert.equal(out.blocked, false, "nothing is open, so nothing holds the merge");
   assert.equal(github.lastCheckRun()?.conclusion, "success");
-  assert.match(github.lastReview()?.body ?? "", /Clean pass/);
+  assert.match(github.lastReview()?.body ?? "", /No actionable comments were generated/);
+  assert.doesNotMatch(github.lastReview()?.body ?? "", /still open/);
 });
 
 test("a finding raised again on every push is not duplicated, and keeps blocking", async () => {
@@ -324,7 +325,8 @@ test("with no control-plane at all, a clean review still reads as a clean pass",
   const { reviewer, github } = wire([], HEAD_2);
   const out = await runReview(job(), { github, reviewer, reviewConfig: BLOCKING });
   assert.equal(out.carriedCount, 0);
-  assert.match(github.lastReview()?.body ?? "", /Clean pass/);
+  assert.match(github.lastReview()?.body ?? "", /No actionable comments were generated/);
+  assert.doesNotMatch(github.lastReview()?.body ?? "", /could not reach/);
 });
 
 test("the ledger is written only after the review is actually posted", async () => {

@@ -275,14 +275,22 @@
         rel(r.createdAt),
       ].join(" · ");
       const title = `${esc(r.repo)} <span style="color:var(--text-faint)">#${Number(r.pr)}</span> ${esc(r.title)}`;
+      // The pull request link: what the orchestrator sent, or, for rows recorded
+      // before it sent one, the review link with its fragment removed (a review
+      // URL is the pull request URL plus "#pullrequestreview-N").
+      const prLink = r.prUrl || (r.url ? String(r.url).split("#")[0] : "");
+      const actions = [
+        prLink ? `<a class="btn btn-soft btn-sm" href="${esc(prLink)}" target="_blank" rel="noopener noreferrer">Open PR</a>` : "",
+        r.url ? `<a class="btn btn-soft btn-sm" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open review</a>` : "",
+      ].filter(Boolean).join(" ");
 
       return `<div class="review">
         <div class="review-head">
           <div>
-            <div class="r-title">${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" style="color:inherit">${title}</a>` : title}</div>
+            <div class="r-title">${prLink ? `<a href="${esc(prLink)}" target="_blank" rel="noopener noreferrer" style="color:inherit">${title}</a>` : title}</div>
             <div class="r-meta">${esc(meta)}</div>
           </div>
-          ${r.url ? `<a class="btn btn-soft btn-sm" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">Open PR</a>` : `<span class="badge">${esc(new Date(r.createdAt).toLocaleDateString())}</span>`}
+          ${actions || `<span class="badge">${esc(new Date(r.createdAt).toLocaleDateString())}</span>`}
         </div>${bodyHtml}${retentionRow(r.retention)}
       </div>`;
     }).join("");

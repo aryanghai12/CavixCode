@@ -1,5 +1,6 @@
 export {
   runPhase1Review,
+  renderFilesForModel,
   type Phase1Deps,
   type Phase1Input,
   type Phase1Result,

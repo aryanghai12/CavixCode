@@ -131,13 +131,12 @@ test("a review with findings still concludes success when the owner did not ask 
 
   const done = github.lastCheckRun()!;
   assert.equal(done.conclusion, "success", "Cavix never gates a merge it was not invited to gate");
-  assert.match(done.title, /^Review complete\. 1 finding, highest high$/);
-  // The expanded view carries the same Scope module the review comment opens
-  // with, so the two surfaces cannot disagree about what was scanned.
-  assert.match(done.summary, /\| \| Signal \| Reading \|/);
-  assert.match(done.summary, /\*\*Review Effort\*\*/);
-  assert.match(done.summary, /◈ 1 high/);
-  assert.match(done.summary, /listed in the Cavix review comment/);
+  assert.match(done.title, /^Review complete\. 1 actionable finding, highest major$/);
+  // The expanded view counts by severity and names each actionable finding,
+  // so a reader of the Checks box alone knows what is wrong and where.
+  assert.match(done.summary, /\| Severity \| Count \|/);
+  assert.match(done.summary, /\| 🟠 Major \| 1 \|/);
+  assert.match(done.summary, /full review is on the \[pull request\]\(https:\/\/github\.com\/acme\/widget\/pull\/\d+\)/);
 });
 
 test("a clean review says so on the check row", async () => {
@@ -146,8 +145,8 @@ test("a clean review says so on the check row", async () => {
 
   const done = github.lastCheckRun()!;
   assert.equal(done.conclusion, "success");
-  assert.equal(done.title, "Review complete. No issues found");
-  assert.match(done.summary, /had nothing to raise/);
+  assert.equal(done.title, "Review complete. No actionable issues");
+  assert.match(done.summary, /full review is on the \[pull request\]/);
 });
 
 test("the check links to the review it summarises", async () => {

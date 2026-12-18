@@ -180,6 +180,15 @@ export interface OwnReview {
   id: number;
   /** "COMMENTED" | "CHANGES_REQUESTED" | "APPROVED" | "DISMISSED". */
   state: string;
+  /**
+   * The commit the review was posted against, where the host records it.
+   *
+   * What lets an automatic job ask "did Cavix already review this exact
+   * commit?" before spending a model call. Without it, a webhook redelivered
+   * after a restart, a reopened pull request, or a queue replay after the
+   * service woke from sleep posted the same review again.
+   */
+  commitId?: string;
 }
 
 /**
@@ -385,6 +394,14 @@ export interface ReviewPlatform {
   fetchCompareDiff?(ref: PullRef, fromSha: string, toSha: string): Promise<string>;
   /** Delete one inline review comment. Idempotent: a missing one is a success. */
   deleteReviewComment(ref: PullRef, commentId: number): Promise<void>;
+  /**
+   * Rewrite one of our inline review comments.
+   *
+   * Optional. Used to mark a comment "Resolved in <commit>" when a re-review
+   * finds its finding fixed, which keeps the conversation readable; a platform
+   * without it falls back to deleting the comment.
+   */
+  updateReviewComment?(ref: PullRef, commentId: number, body: string): Promise<void>;
   /**
    * Open the Cavix row in the PR's Checks box. Returns 0 when the check could
    * not be created, which is an ordinary outcome rather than an error: check

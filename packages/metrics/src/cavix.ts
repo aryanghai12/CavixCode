@@ -108,7 +108,13 @@ export type StageName =
    * a model instead of from everything still open, which is the shape of the
    * bug this stage exists to prevent.
    */
-  | "pr_ledger";
+  | "pr_ledger"
+  /** The grounding judge that re-checks findings against the code. */
+  | "grounding"
+  /** The re-review check that asks whether earlier findings are fixed. */
+  | "resolution_check"
+  /** The sticky walkthrough comment. */
+  | "walkthrough";
 
 export function createMetrics(version = "dev"): CavixMetrics {
   const registry = new Registry();

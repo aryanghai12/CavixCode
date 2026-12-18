@@ -185,3 +185,20 @@ test("verifyAndFilter: surfaces VERIFIED, suppresses proven false alarms, keeps 
   );
   assert.equal(proven.body, "b", "the model's explanation is left alone");
 });
+
+test("surface: an inconclusive run says nothing about the finding, so it posts on its own merits", async () => {
+  // No Docker on the host, no recognised test setup, a generator with no repro:
+  // all INCONCLUSIVE, and none of them is evidence the finding is wrong.
+  const verifier = new Verifier({ sandbox: new FakeSandboxBackend(), testGen: new FakeTestGenerator(() => null) });
+  const f: Finding = { path: "a.mjs", line: 1, severity: "high", category: "correctness", title: "t", body: "b", source: "llm", confidence: 0.6 };
+  const out = await verifyAndFilter([f], { org: "acme", files: [{ path: "package.json", content: "{}" }, { path: "a.mjs", content: "x" }] }, verifier);
+  assert.equal(out.surfaced.length, 1);
+  assert.equal(out.suppressed.length, 0);
+});
+
+test("surface: a finding not worth a sandbox is kept at ordinary confidence", async () => {
+  const verifier = new Verifier({ sandbox: new FakeSandboxBackend(), testGen: new FakeTestGenerator(() => null) });
+  const nit: Finding = { path: "a.mjs", line: 1, severity: "low", category: "maintainability", title: "t", body: "b", source: "llm", confidence: 0.6 };
+  const out = await verifyAndFilter([nit], { org: "acme", files: [] }, verifier);
+  assert.equal(out.surfaced.length, 1, "adjudication already applied the confidence bar; this is not a second, hidden one");
+});

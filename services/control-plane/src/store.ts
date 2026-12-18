@@ -266,8 +266,10 @@ export interface ReviewRecord {
   repo: string;
   pr: number;
   title: string;
-  /** Link to the posted review, so a dashboard row opens the pull request. */
+  /** Link to the posted review. */
   url?: string;
+  /** Link to the pull request itself. */
+  prUrl?: string;
   createdAt: string;
   findings: StoredFinding[];
   /**
@@ -300,6 +302,7 @@ export interface SaveReviewInput {
   pr: number;
   title: string;
   url?: string;
+  prUrl?: string;
   findings: Array<Finding & { verified?: boolean }>;
   costUsd?: number;
   model?: string;
@@ -944,6 +947,7 @@ export class InMemoryStore implements Store {
       pr: input.pr,
       title: input.title,
       ...(input.url ? { url: input.url } : {}),
+      ...(input.prUrl ? { prUrl: input.prUrl } : {}),
       createdAt: new Date().toISOString(),
       findings,
       ...(typeof input.costUsd === "number" ? { costUsd: input.costUsd } : {}),

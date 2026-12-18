@@ -95,6 +95,15 @@ export interface Finding {
    * (source=policy). This is the structural basis of a non-bypassable gate.
    */
   immutable?: boolean;
+  /**
+   * The identity this finding already has on the pull request's ledger.
+   *
+   * Set by the re-review matcher when a finding re-raises one an earlier review
+   * already reported, possibly under a reworded title. Without it the model's
+   * rewording made the old entry look fixed and the new one look new, so every
+   * push "resolved" findings nobody touched and re-posted them as duplicates.
+   */
+  fingerprint?: string;
 }
 
 export interface Usage {
@@ -113,6 +122,24 @@ export interface FileChange {
   summary: string;
 }
 
+export interface ReleaseNoteGroup {
+  category: string;
+  items: string[];
+}
+
+export interface ChangeCohort {
+  /** Short label for the group, e.g. "Review workflow". */
+  label: string;
+  files: string[];
+  summary: string;
+}
+
+export interface PrCheck {
+  name: string;
+  status: "pass" | "fail" | "inconclusive";
+  explanation: string;
+}
+
 export interface ReviewResult {
   summary: string;
   findings: Finding[];
@@ -120,6 +147,28 @@ export interface ReviewResult {
   walkthrough?: FileChange[];
   /** How much human attention this PR deserves, 1 (trivial) to 5 (demanding). */
   effort?: number;
+  /** The model's estimate of a careful human review, in minutes. */
+  effortMinutes?: number;
+  /**
+   * Release-note style summary, grouped by kind of change ("New Features",
+   * "Bug Fixes", ...). This is what goes at the top of the PR description.
+   */
+  releaseNotes?: ReleaseNoteGroup[];
+  /**
+   * The walkthrough's change table: related files grouped into one row with one
+   * description, the way a human would explain the change.
+   */
+  changes?: ChangeCohort[];
+  /**
+   * Built-in checks on the pull request itself (does the title describe the
+   * change, does the description explain it), as the walkthrough reports them.
+   */
+  checks?: PrCheck[];
+  /**
+   * A mermaid sequenceDiagram the model drew for a change with a real
+   * multi-component flow. Empty when there is none worth drawing.
+   */
+  diagram?: string;
   usage: Usage;
   costUsd: number;
   model: string;

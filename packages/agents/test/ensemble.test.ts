@@ -58,8 +58,32 @@ test("ensemble: findings carry agent attribution and cross-file evidence", async
   assert.equal(apiFinding.evidence![0].path, "src/routes.ts", "evidence cites the cross-file caller");
 });
 
-test("ensemble: model routing sends frontier agents to the frontier model", async () => {
+test("ensemble: by default every agent runs on the workspace's own model", async () => {
+  // The default tier map used to hardcode Claude ids, so a workspace on Gemini
+  // sent "claude-opus-5" to Google and every agent failed. Empty means "the
+  // workspace's model", which is the only id guaranteed to exist on its provider.
   const { ensemble } = makeEnsemble();
+  const res = await ensemble.run(INPUT);
+  for (const a of res.perAgent) assert.equal(a.model, "", `${a.agentId} carries no override`);
+  assert.equal(res.failedAgents.length, 0);
+});
+
+test("ensemble: a failing agent is reported as FAILED, never as an abstention", async () => {
+  const config: GatewayConfigData = { orgs: { acme: { provider: "fake", apiKey: "k", model: "u" } } };
+  const gateway = new Gateway({
+    providers: new Map([["fake", new FakeProvider(() => { throw new Error("google: HTTP 404 model not found"); })]]),
+    config,
+  });
+  const res = await new AgentEnsemble({ gateway }).run(INPUT);
+  assert.equal(res.failedAgents.length, 7);
+  assert.equal(res.abstainedAgents.length, 0, "a crash is not 'nothing to report'");
+  assert.match(res.perAgent[0].error ?? "", /HTTP 404/);
+});
+
+test("ensemble: model routing sends frontier agents to the frontier model", async () => {
+  const config: GatewayConfigData = { orgs: { acme: { provider: "fake", apiKey: "k", model: "u" } } };
+  const gateway = new Gateway({ providers: new Map([["fake", new FakeProvider(agentAwareResponder)]]), config });
+  const ensemble = new AgentEnsemble({ gateway, tierConfig: { cheap: "claude-sonnet-5", frontier: "claude-opus-5" } });
   const res = await ensemble.run(INPUT);
   const security = res.perAgent.find((a) => a.agentId === "security")!;
   const performance = res.perAgent.find((a) => a.agentId === "performance")!;

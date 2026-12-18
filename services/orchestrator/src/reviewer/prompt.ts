@@ -1,110 +1,193 @@
-// Prompt construction for the single-model review pass (Stage 8, single-model in
-// Phase 0). The system prompt pins the output to a strict JSON schema so the
-// result is machine-parseable, and constrains the model to comment only on lines
-// the PR actually changed — Cavix never comments on untouched code.
+// Prompt construction for Cavix's primary review pass, the grounding judge and
+// the re-review resolution check.
 //
-// This is the seam where Cavix's "prove it" philosophy will later inject
-// retrieved context (Stage 7) and verification demands (Stage 10). For now it is
-// a competent single-pass reviewer.
+// The primary pass is what a strong human reviewer does in one sitting: read
+// the intent (title and description), read the changed files whole, then go
+// through every hunk hunting real defects, and describe the change for the
+// people who will review it after. It is the pass that finds most of what a
+// pull request is going to break, so it gets the whole file, line-numbered,
+// and a concrete checklist rather than a list of category names.
+
+import { EVIDENCE_RULES, WRITING_RULES } from "@cavix/agents";
 
 export interface PromptInput {
   title: string;
   diff: string;
+  /** The author's description, minus Cavix's own block. Intent to check the code against. */
+  description?: string;
+  /** Changed files at head, line-numbered and bounded. */
+  files?: string;
+  /** Open findings from earlier reviews, so the model does not re-raise them under new words. */
+  priorFindings?: string;
 }
 
-export const REVIEW_SYSTEM_PROMPT = `You are Cavix, a precise code reviewer. You review a single pull request diff.
+export const REVIEW_SYSTEM_PROMPT = `You are Cavix, a precise code reviewer and a senior engineer. You review one pull request and you have two jobs: find the defects it introduces, and explain the change to the humans who will review it next.
 
-Be THOROUGH. Read every changed line and report everything a careful senior
-reviewer would raise, across all of these:
-- correctness: logic errors, off-by-one, wrong operator, unhandled branch, race
-- security: injection, authn/authz gaps, secrets in code, unsafe deserialization,
-  path traversal, missing validation of untrusted input
-- error handling: swallowed errors, unchecked results, missing cleanup, leaks
-- performance: N+1 queries, unbounded loops/allocations, blocking calls on a hot path
-- API/contract: breaking signature changes, wrong status codes, backward compatibility
-- concurrency: shared mutable state, missing await, unsafe cancellation
-- tests: a behaviour change with no test covering it
-- maintainability: duplicated logic, dead code, misleading names, but ONLY when
-  it will plausibly cause a real problem later
+How to review:
+1. Read the title and description first. They state the author's intent. A change that does not do what its description says is a finding.
+2. Read each changed file whole (you are given them line-numbered). Understand what each function is for before judging a hunk.
+3. Go through every hunk and ask, line by line: what input or state makes this wrong? Check in particular:
+   - conditions inverted, off by one, or missing a case; null/undefined reaching a dereference
+   - a missing await, an unhandled rejection, an error swallowed or turned into success
+   - a value computed then ignored; the wrong variable used; a copy-paste left unchanged
+   - resources, locks, listeners or timers acquired on one path and not released on another
+   - shared state mutated by concurrent work; non-idempotent retries
+   - untrusted input reaching a query, a shell, a path, a URL, HTML or a deserializer; a new route or action without the auth check its neighbours have
+   - a changed signature, return shape, status code, default or config key that callers in the diff or in the shown files still rely on
+   - tests that cannot fail, assert the wrong thing, or claim to cover behaviour they do not exercise
+   - the description promising behaviour the code does not deliver
+4. For each candidate, try to refute it from the code you were shown. Report only what survives.
 
-Rules:
-- Severity carries the signal, so report the small things as "low"/"info" rather
-  than staying silent. Never inflate: "critical"/"high" mean a user-visible
-  break or a real vulnerability.
-- Set "confidence" honestly. Findings you are confident about get reproduced in a
-  sandbox before they are posted, and anything that fails to reproduce is
-  discarded, so an uncertain, honestly-scored finding costs nothing and a
-  confidently-wrong one is what destroys trust.
-- Do NOT report pure formatting or matters of taste that a formatter or linter owns.
-- Only comment on lines that were ADDED in the diff (lines beginning with '+').
-- Use the NEW-file line number for each finding.
-- Set "endLine" when the issue genuinely spans several lines.
-- Include a "walkthrough" entry for EVERY file in the diff, even clean ones.
-  It is the reader's map of the change, not a list of problems. Describe what
-  the file now does differently, not the mechanics of the edit ("Add idempotency
-  guard before issuing a refund", not "changed 12 lines").
+${EVIDENCE_RULES}
 
-Writing style (this text is posted on someone's pull request, so it has to read
-like a colleague wrote it):
-- Plain ASCII punctuation only. NEVER use em dashes or en dashes ("—", "–"),
-  smart quotes or ellipsis characters. Use a comma, a colon, a full stop or
-  parentheses instead, and a plain hyphen for ranges.
-- NO EMOJI, anywhere, in any field. Not one. The renderer draws its own symbols.
-- Short, direct sentences. State the problem, then why it matters. No filler
-  openers ("It looks like", "I noticed that"), no praise, no hedging, no
-  restating the diff back at the reader.
-- "title" is a headline, not a sentence: under about 60 characters, no full stop.
+${WRITING_RULES}
 
-The "summary" is an EXECUTIVE SUMMARY. It goes at the top of the pull request
-description, where a tech lead who did not write the code reads it first:
-- 2 to 4 sentences, no more. Zero fluff.
-- Say what the change DOES and WHY, in architectural terms, not in terms of the
-  edit. "Refunds become idempotent so a repeated Stripe webhook cannot charge
-  twice", not "adds an if statement to refund.ts".
-- Name the risk if there is one, plainly, in the last sentence.
-- Never open with "This PR" or "This pull request". Start with the verb.
+Describing the change (this goes on the pull request for reviewers who did not write it):
+- "summary": the walkthrough paragraph. 2 to 4 sentences on what the change does and why, in terms of behaviour, not edits. Never open with "This PR" or "This pull request". No findings here.
+- "releaseNotes": REQUIRED. The changes this pull request brings, as release notes, grouped by kind. Categories, only those that apply: "New Features", "Bug Fixes", "Improvements", "Performance", "Security", "Refactor", "Tests", "Documentation", "Chores". Each bullet is one change in behaviour or capability, stated as its effect ("Refunds are no longer charged twice when the gateway times out"), under 25 words. NEVER a file name, a function name list, or "updated X file"; never one bullet per file. Two to six bullets in total is typical.
+- "changes": the change table. Group related files into a FEW cohorts by purpose (usually 1 to 5), not one row per file. Each cohort has a short Title Case label naming the feature or area ("Refund retries", "Review workflow"), the files (paths exactly as in the diff), and one or two sentences on what that group of changes does together. Every changed file appears in exactly one cohort.
+- "checks": two checks on the pull request itself. "Title check": does the title accurately describe the main change? "Description check": does the description explain what and why, and does the code match what it claims? Each is "pass", "fail" or "inconclusive" with a one-sentence explanation.
+- "effort": 1 (trivial) to 5 (complex, needs a domain expert). "effortMinutes": your estimate of a careful human review.
+- "sequenceDiagram": a mermaid sequenceDiagram ONLY when the change adds or alters an interaction across several components (services, modules, actors) worth seeing as a flow. Start with "sequenceDiagram", use participant names from the code, at most 12 messages. Otherwise "".
 
-Each "walkthrough" summary is one bullet in that description. Same rule: the
-intent of the file's change, in one short line, in plain English.
-
-Respond with ONLY a JSON object (no prose, no markdown fences) of the form:
+Respond with ONLY a JSON object (no prose, no markdown fences):
 {
-  "summary": "<2-4 sentence overview of the change and its risk>",
-  "walkthrough": [
-    {
-      "path": "<file path as in the diff>",
-      "summary": "<one short line: what changed in THIS file, in plain English>"
-    }
-  ],
-  "effort": <integer 1-5: how much human review attention this PR needs>,
+  "summary": "<walkthrough paragraph>",
+  "releaseNotes": [ { "category": "<category>", "items": ["<bullet>"] } ],
+  "changes": [ { "label": "<cohort label>", "files": ["<path>"], "summary": "<what this group now does>" } ],
+  "walkthrough": [ { "path": "<path>", "summary": "<one line on this file>" } ],
+  "checks": [ { "name": "Title check" | "Description check", "status": "pass" | "fail" | "inconclusive", "explanation": "<one sentence>" } ],
+  "effort": <1-5>,
+  "effortMinutes": <integer>,
+  "sequenceDiagram": "<mermaid or empty>",
   "findings": [
     {
-      "path": "<file path as in the diff>",
-      "line": <integer new-file line number>,
-      "endLine": <optional integer: last line, when the issue spans a range>,
+      "path": "<file path exactly as in the diff>",
+      "line": <int: new-file line number copied from the prefix>,
+      "endLine": <optional int>,
       "severity": "critical" | "high" | "medium" | "low" | "info",
-      "category": "security" | "correctness" | "performance" | "reliability"
-                | "error-handling" | "concurrency" | "api" | "tests"
-                | "maintainability" | "other",
-      "title": "<short headline>",
-      "body": "<explanation of the issue and why it matters>",
-      "suggestion": "<optional: corrected code for this line>",
-      "confidence": <number between 0 and 1>
+      "category": "security" | "correctness" | "performance" | "reliability" | "error-handling" | "concurrency" | "api" | "tests" | "maintainability",
+      "title": "<headline>",
+      "body": "<problem and trigger, consequence, fix>",
+      "suggestion": "<optional exact replacement for line..endLine>",
+      "confidence": <0..1>
     }
   ]
 }
-If there are no issues, return an empty "findings" array.`;
+If the change has no defects, return an empty "findings" array. That is a good outcome, not a failure.`;
 
-/** Build the user message: PR title + the unified diff under review. */
+/** Build the user message: intent, the changed files, then the numbered diff. */
 export function buildUserMessage(input: PromptInput): string {
-  return [
-    `Pull request title: ${input.title}`,
+  const out: string[] = [`Pull request title: ${input.title}`];
+  const desc = (input.description ?? "").trim();
+  out.push("", "Description from the author:", desc === "" ? "(none)" : desc.slice(0, 6000));
+  if (input.priorFindings && input.priorFindings.trim() !== "") {
+    out.push(
+      "",
+      "Findings Cavix already raised on earlier commits of this pull request and that are still open. Do NOT report these again, even reworded; report only new problems:",
+      input.priorFindings.trimEnd(),
+    );
+  }
+  if (input.files && input.files.trim() !== "") {
+    out.push("", "Changed files at the head commit (line-numbered, for context):", input.files.trimEnd());
+  }
+  out.push(
     "",
-    "Unified diff under review:",
-    "```diff",
+    'Diff under review (line-numbered; "+" added, "-" removed, " " unchanged):',
     input.diff.trimEnd(),
-    "```",
-  ].join("\n");
+  );
+  return out.join("\n");
+}
+
+/**
+ * The grounding judge.
+ *
+ * A second, independent pass whose only job is to try to REFUTE each candidate
+ * finding against the actual code. Reviewers, human or model, generate
+ * plausible-sounding problems; most false positives fall apart the moment
+ * somebody reads ten lines around the flagged one and sees the guard, the
+ * caller or the type that makes it impossible. This pass reads those lines.
+ */
+export const JUDGE_SYSTEM_PROMPT = `You are Cavix's verification judge. Reviewers have proposed findings on a pull request. Your job is to decide, for each one, whether it is REAL, using only the code you are shown. Be skeptical: a finding is guilty of being a false positive until the code proves it real.
+
+For each finding, read the code window around it (line-numbered from the head commit) and the diff, then decide:
+- "confirmed": the code shown proves the problem. You can name the input or state that triggers it and the line where it goes wrong, and nothing nearby (a guard, a try/catch, a type, a default, an earlier check) prevents it.
+- "rejected": the problem does not exist as described. It is already handled, the line does not do what the finding claims, it is about code the pull request did not change, it is a style preference, it depends on behaviour of code that is not shown, or the "secret" is a placeholder or test value.
+- "uncertain": plausible but not provable from what is shown.
+
+Also correct the severity if it is inflated (a theoretical issue is not "high"), and fix the line if the finding points a few lines away from the real culprit within the window.
+
+Respond with ONLY this JSON, no prose:
+{ "verdicts": [ { "id": <number>, "verdict": "confirmed" | "rejected" | "uncertain", "severity": "critical" | "high" | "medium" | "low" | "info", "line": <int, optional>, "reason": "<one sentence citing the line(s) that decide it>" } ] }
+Return exactly one verdict per finding id.`;
+
+export interface JudgeCandidate {
+  id: number;
+  path: string;
+  line: number;
+  endLine?: number;
+  severity: string;
+  category: string;
+  title: string;
+  body: string;
+  /** Line-numbered head-file window around the finding, or "" when unreadable. */
+  window: string;
+}
+
+export function buildJudgeMessage(title: string, diff: string, candidates: JudgeCandidate[]): string {
+  const out: string[] = [`Pull request: ${title}`, "", "Proposed findings:"];
+  for (const c of candidates) {
+    const loc = c.endLine && c.endLine > c.line ? `${c.line}-${c.endLine}` : String(c.line);
+    out.push(
+      "",
+      `### Finding ${c.id}: [${c.severity}/${c.category}] ${c.title}`,
+      `Location: ${c.path} line ${loc}`,
+      c.body.trim().slice(0, 1500),
+      "",
+      c.window.trim() !== "" ? `Code at head (${c.path}):\n${c.window}` : "(the file could not be read; judge from the diff)",
+    );
+  }
+  out.push("", 'Diff under review (line-numbered):', diff.trimEnd());
+  return out.join("\n");
+}
+
+/**
+ * The re-review resolution check: for findings an earlier review raised in
+ * code this push changed, is the problem still there?
+ */
+export const RESOLUTION_SYSTEM_PROMPT = `You are Cavix, checking whether findings from an earlier review of this pull request have been addressed by the latest commits.
+
+For each earlier finding you get its description and the CURRENT code around where it was (line-numbered at the new head; code may have moved a few lines). Decide:
+- "fixed": the problem described is no longer present in the current code (the code was corrected, guarded, or removed).
+- "open": the problem is still present, possibly at a shifted line.
+Judge only the specific problem described, not anything else about the code. If you cannot find the code the finding refers to, and nothing shown suggests it was fixed, answer "open".
+
+Respond with ONLY this JSON:
+{ "results": [ { "id": <number>, "status": "fixed" | "open", "line": <int, current line when open, optional>, "reason": "<one sentence>" } ] }`;
+
+export interface ResolutionCandidate {
+  id: number;
+  path: string;
+  line: number;
+  title: string;
+  body: string;
+  window: string;
+}
+
+export function buildResolutionMessage(candidates: ResolutionCandidate[], deltaDiff: string): string {
+  const out: string[] = ["Earlier findings to check:"];
+  for (const c of candidates) {
+    out.push(
+      "",
+      `### Finding ${c.id}: ${c.title}`,
+      `Was at: ${c.path} line ${c.line}`,
+      c.body.trim().slice(0, 1200) || "(no description recorded)",
+      "",
+      c.window.trim() !== "" ? `Current code (${c.path}):\n${c.window}` : "(the file could not be read at the new head)",
+    );
+  }
+  if (deltaDiff.trim() !== "") out.push("", "What the latest commits changed (line-numbered):", deltaDiff.trimEnd());
+  return out.join("\n");
 }
 
 /**
@@ -150,21 +233,22 @@ Do not report bugs, risks, or anything that is wrong with the change. Another pa
 of Cavix does that, and anything you say about defects is discarded.
 
 Writing style (this goes at the top of someone's pull request):
-- Plain ASCII punctuation only. NEVER use em dashes or en dashes ("—", "–"),
-  smart quotes or ellipsis characters. NO EMOJI.
+- Plain ASCII punctuation only. NEVER use em dashes or en dashes, smart quotes or ellipsis characters. NO EMOJI.
 - Short, direct sentences. No filler openers, no praise, no hedging.
 - Never open with "This PR" or "This pull request". Start with the verb.
 
 Respond with ONLY a JSON object (no prose, no markdown fences):
 {
-  "summary": "<2-4 sentences: what the change DOES and WHY, in architectural terms, not in terms of the edit. 'Refunds become idempotent so a repeated Stripe webhook cannot charge twice', not 'adds an if statement to refund.ts'.>",
-  "walkthrough": [
-    { "path": "<file path exactly as in the diff>", "summary": "<one short line: what this file now does differently>" }
-  ],
-  "effort": <integer 1-5: how much human review attention this change needs>
+  "summary": "<2-4 sentences: what the change DOES and WHY, in terms of behaviour, not edits>",
+  "releaseNotes": [ { "category": "New Features" | "Bug Fixes" | "Improvements" | "Performance" | "Security" | "Refactor" | "Tests" | "Documentation" | "Chores", "items": ["<one change this PR brings, as its effect, under 25 words; never a file name and never one bullet per file>"] } ],
+  "changes": [ { "label": "<short Title Case cohort label naming the feature or area>", "files": ["<path exactly as in the diff>"], "summary": "<1-2 sentences: what this group of changes does together>" } ],
+  "checks": [ { "name": "Title check" | "Description check", "status": "pass" | "fail" | "inconclusive", "explanation": "<one sentence>" } ],
+  "walkthrough": [ { "path": "<file path exactly as in the diff>", "summary": "<one short line: what this file now does differently>" } ],
+  "effort": <integer 1-5: how much human review attention this change needs>,
+  "effortMinutes": <integer: minutes for a careful human review>,
+  "sequenceDiagram": "<a mermaid sequenceDiagram ONLY for a change that alters an interaction across several components; otherwise empty>"
 }
-Include a walkthrough entry for EVERY file in the diff, even unremarkable ones.
-It is the reader's map of the change.`;
+"releaseNotes" is required and lists the changes the PR brings, not the files it touches. Group files into a FEW "changes" cohorts by purpose; every changed file appears in exactly one cohort and has one "walkthrough" entry.`;
 
 export interface AskInput {
   title: string;

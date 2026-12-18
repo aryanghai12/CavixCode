@@ -101,11 +101,13 @@ test("e2e: stream → bridge → engine → workflow → posted PR review", asyn
   assert.equal(review.comments[0].path, "src/auth.js");
   assert.equal(review.comments[0].line, 12);
   assert.match(review.comments[0].body, /SQL injection/);
-  assert.match(review.body, /Cavix Review/);
+  assert.match(review.body, /Actionable comments posted: 1/);
+  assert.match(review.body, /\[Pull request\]\(https:\/\/github\.com\/acme\/widget\/pull\/42\)/, "the review links back");
 
-  // Cost accounting happened (Stage 13 seam).
-  assert.equal(gateway.costLog().length, 1);
-  assert.equal(gateway.costLog()[0].org, "acme");
+  // Cost accounting happened (Stage 13 seam): the review and its grounding pass,
+  // both billed to the org's own key.
+  assert.ok(gateway.costLog().length >= 1);
+  assert.ok(gateway.costLog().every((c) => c.org === "acme"));
 
   // Acceptance: well under the 60s budget (this is in-process, so milliseconds).
   assert.ok(elapsedMs < 60_000, `review took ${elapsedMs}ms, budget 60000ms`);
@@ -180,7 +182,7 @@ test("e2e: a clean diff posts a no-issues summary and no inline comments", async
   const outcome = await runReview(makeJob(), { github, reviewer: new Reviewer({ gateway }) });
   assert.equal(outcome.findingCount, 0);
   assert.equal(outcome.inlineCount, 0);
-  assert.match(github.lastReview()!.body, /Clean pass/);
+  assert.match(github.lastReview()!.body, /No actionable comments were generated/);
 });
 
 test("gatekeeper: a repo toggled OFF is skipped — no review is posted", async () => {

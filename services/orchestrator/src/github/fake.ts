@@ -8,6 +8,7 @@ import {
   type PlatformName,
   type ReviewPlatform,
   type OwnReview,
+  type OwnInlineComment,
   type PullRef,
   type PostedReview,
   type PullMeta,
@@ -62,14 +63,21 @@ export interface FakeGitHubOptions {
   capabilities?: PlatformCapabilities;
   /** The browser root this fake claims. Defaults to GitHub's. */
   webUrl?: string;
+  /** "open" | "closed" | "merged". Defaults to open. Settable later via `pullState`. */
+  state?: string;
 }
 
 export class FakeGitHubClient implements ReviewPlatform {
   readonly platform: PlatformName;
   readonly capabilities: PlatformCapabilities;
   readonly webUrl: string;
-  private readonly diff: string;
-  private readonly headSha: string;
+  private diff: string;
+  /** The live head commit. Unset means "whatever commit the job names". Settable. */
+  liveHead: string | undefined;
+  /** The live state getPull reports. Settable, to drive the closed/merged path. */
+  pullState: string;
+  /** Inline comments rewritten in place, in order. */
+  readonly editedComments: Array<{ id: number; body: string }> = [];
   private readonly title: string;
   private readonly files: Record<string, string>;
   /** The PR description, as Cavix has left it. Assertable in tests. */
@@ -105,7 +113,8 @@ export class FakeGitHubClient implements ReviewPlatform {
 
   constructor(opts: FakeGitHubOptions) {
     this.diff = opts.diff;
-    this.headSha = opts.headSha ?? "resolvedheadsha";
+    this.liveHead = opts.headSha;
+    this.pullState = opts.state ?? "open";
     this.title = opts.title ?? "Fake pull request";
     this.pullBody = opts.body ?? "";
     this.files = { ...(opts.files ?? {}) };
@@ -127,6 +136,12 @@ export class FakeGitHubClient implements ReviewPlatform {
     return this.commandAuthors ? this.commandAuthors(username) : true;
   }
 
+  /** Simulate a push: new diff, new file contents. */
+  push(diff: string, files: Record<string, string>): void {
+    this.diff = diff;
+    Object.assign(this.files, files);
+  }
+
   async fetchPullDiff(_ref: PullRef): Promise<string> {
     return this.diff;
   }
@@ -140,14 +155,16 @@ export class FakeGitHubClient implements ReviewPlatform {
     return this.limitations;
   }
 
-  async getPull(_ref: PullRef): Promise<PullMeta> {
+  async getPull(ref: PullRef): Promise<PullMeta> {
     return {
-      headSha: this.headSha,
+      // With no head configured the fake follows the job, so a test that does
+      // not care about staleness never trips the "a newer commit exists" guard.
+      headSha: this.liveHead ?? (ref.headSha || "resolvedheadsha"),
       baseSha: "basesha",
       baseRef: "main",
       title: this.title,
       draft: this.draft,
-      state: "open",
+      state: this.pullState,
       body: this.pullBody,
     };
   }
@@ -242,9 +259,9 @@ export class FakeGitHubClient implements ReviewPlatform {
 
   async listOwnReviews(_ref: PullRef): Promise<OwnReview[]> {
     return this.submissions
-      .map((s, i) => ({ id: 1001 + i, state: this.reviewState.get(1001 + i) ?? "COMMENTED", body: s.review.body }))
+      .map((s, i) => ({ id: 1001 + i, state: this.reviewState.get(1001 + i) ?? "COMMENTED", body: s.review.body, commitId: s.ref.headSha }))
       .filter((r) => r.body.includes(REVIEW_MARKER))
-      .map(({ id, state }) => ({ id, state }));
+      .map(({ id, state, commitId }) => ({ id, state, ...(commitId ? { commitId } : {}) }));
   }
 
   async dismissReview(_ref: PullRef, reviewId: number, message: string): Promise<void> {
@@ -269,6 +286,33 @@ export class FakeGitHubClient implements ReviewPlatform {
 
   async deleteReviewComment(_ref: PullRef, commentId: number): Promise<void> {
     this.deletedComments.push(commentId);
+  }
+
+  async updateReviewComment(_ref: PullRef, commentId: number, body: string): Promise<void> {
+    this.editedComments.push({ id: commentId, body });
+    this.commentBodies.set(commentId, body);
+  }
+
+  /** Bodies rewritten in place, keyed by synthetic comment id. */
+  private readonly commentBodies = new Map<number, string>();
+
+  /**
+   * Our own inline comments, as a re-review reads them back: one synthetic id
+   * per inline comment of every posted review, minus deleted ones, with any
+   * in-place edit applied. Opt-in, so existing tests keep their old behaviour.
+   */
+  readInlineComments = false;
+  async listOwnInlineComments(_ref: PullRef): Promise<OwnInlineComment[]> {
+    if (!this.readInlineComments) return [];
+    const out: OwnInlineComment[] = [];
+    this.submissions.forEach((s, i) => {
+      s.review.comments.forEach((c, j) => {
+        const id = (1001 + i) * 100 + j;
+        if (this.deletedComments.includes(id)) return;
+        out.push({ id, body: this.commentBodies.get(id) ?? c.body, path: c.path, line: c.line });
+      });
+    });
+    return out;
   }
 
   /** The most recently posted review, for assertions / demo logging. */

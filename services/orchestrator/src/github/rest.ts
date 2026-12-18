@@ -327,10 +327,10 @@ export class RestGitHubClient implements ReviewPlatform {
       headers: await this.headers(ref, "application/vnd.github+json"),
     });
     if (!res.ok) return []; // best-effort cleanup: never fail a review over it
-    const data = (await res.json()) as Array<{ id: number; state?: string; body?: string }>;
+    const data = (await res.json()) as Array<{ id: number; state?: string; body?: string; commit_id?: string }>;
     return data
       .filter((r) => (r.body ?? "").includes(REVIEW_MARKER))
-      .map((r) => ({ id: r.id, state: r.state ?? "" }));
+      .map((r) => ({ id: r.id, state: r.state ?? "", ...(r.commit_id ? { commitId: r.commit_id } : {}) }));
   }
 
   /**
@@ -425,6 +425,21 @@ export class RestGitHubClient implements ReviewPlatform {
     } catch {
       return "";
     }
+  }
+
+  async updateReviewComment(ref: PullRef, commentId: number, body: string): Promise<void> {
+    const url = `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/pulls/comments/${commentId}`;
+    const res = await this.fetchImpl(url, {
+      method: "PATCH",
+      headers: {
+        ...(await this.headers(ref, "application/vnd.github+json")),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ body }),
+    });
+    if (res.ok) return;
+    const detail = await res.text().catch(() => "");
+    throw new Error(`github: update review comment HTTP ${res.status} ${res.statusText}: ${detail.slice(0, 200)}`);
   }
 
   async deleteReviewComment(ref: PullRef, commentId: number): Promise<void> {

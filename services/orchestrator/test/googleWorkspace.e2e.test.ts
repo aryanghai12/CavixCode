@@ -54,10 +54,12 @@ test("END TO END: '@cavixcode review' on a Google/Gemini workspace posts a revie
   await handler(job);
 
   assert.deepEqual(github.reactions.map(r => r.content), ["eyes", "rocket"], "acknowledged then completed");
-  assert.equal(github.comments.length, 0, "no failure comment");
+  assert.equal(github.comments.filter((c) => !c.includes("cavix:walkthrough")).length, 0, "no failure comment");
+  assert.equal(github.comments.filter((c) => c.includes("cavix:walkthrough")).length, 1, "one walkthrough comment");
   assert.equal(github.submissions.length, 1, "a review was posted");
   const review = github.lastReview()!;
-  assert.match(review.body, /SQL injection|1 finding/);
+  assert.match(review.body, /Actionable comments posted: 1/);
+  assert.match(review.comments[0].body, /SQL injection/);
   assert.equal(review.comments[0].path, "src/A.java");
   assert.equal(gateway.costLog()[0].provider, "google");
 });

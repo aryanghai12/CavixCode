@@ -180,3 +180,48 @@ test("pipeline: an honest cross-file finding is untouched by the critic", async 
   assert.equal(res.unsupportedCount, 0);
   assert.ok(res.findings.some((f) => f.agent === "api-breaking"));
 });
+
+test("a tool finding on a line this change did not add is not this change's finding", async () => {
+  // The secret scanner reads whole files. A key-shaped placeholder on an
+  // untouched line used to be posted as a high-severity leak on the PR.
+  const config: GatewayConfigData = { orgs: { acme: { provider: "fake", apiKey: "k", model: "m" } } };
+  const gateway = new Gateway({ providers: new Map([["fake", new FakeProvider(() => JSON.stringify({ findings: [] }))]]), config });
+  const files: SourceFile[] = [
+    { path: "auth.ts", content: AUTH + 'const md5 = require("crypto"); md5("x");\n' },
+  ];
+  const index = new CodeIndex(new HeuristicParser());
+  index.indexFiles(files);
+  const res = await runPhase1Review({ org: "acme", title: "t", diff: DIFF }, { gateway, index, sourceFiles: files });
+  assert.equal(res.findings.filter((f) => f.source !== "llm").length, 0);
+  assert.ok(res.outOfDiffDropped >= 1, "the out-of-diff tool hit was counted and dropped");
+});
+
+test("when every agent fails the pipeline says so instead of returning a clean review", async () => {
+  // A workspace on one provider routed to another provider's model id got a 404
+  // from every agent, each counted as an abstention, and a clean review posted.
+  const config: GatewayConfigData = { orgs: { acme: { provider: "fake", apiKey: "k", model: "m" } } };
+  const gateway = new Gateway({
+    providers: new Map([["fake", new FakeProvider(() => { throw new Error("google: HTTP 404 models/claude-opus-5 is not found"); })]]),
+    config,
+  });
+  const index = new CodeIndex(new HeuristicParser());
+  index.indexFiles(SOURCE);
+  await assert.rejects(
+    () => runPhase1Review({ org: "acme", title: "t", diff: DIFF }, { gateway, index, sourceFiles: SOURCE }),
+    /every review agent failed: google: HTTP 404/,
+  );
+});
+
+test("agents read the diff line-numbered and the changed files whole", async () => {
+  const seen: string[] = [];
+  const config: GatewayConfigData = { orgs: { acme: { provider: "fake", apiKey: "k", model: "m" } } };
+  const gateway = new Gateway({
+    providers: new Map([["fake", new FakeProvider((req) => { seen.push(req.messages[0].content); return JSON.stringify({ findings: [] }); })]]),
+    config,
+  });
+  const index = new CodeIndex(new HeuristicParser());
+  index.indexFiles(SOURCE);
+  await runPhase1Review({ org: "acme", title: "t", diff: DIFF }, { gateway, index, sourceFiles: SOURCE });
+  assert.match(seen[0], /^1 \+ \| export function validateToken\(token, opts\) \{$/m);
+  assert.match(seen[0], /### auth\.ts \(\d+ lines\)\n1 \| export function validateToken/);
+});

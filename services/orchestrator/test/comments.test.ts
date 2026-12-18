@@ -46,16 +46,17 @@ test("a genuinely new finding is posted", () => {
   assert.equal(plan.post[0].line, 94);
 });
 
-test("a comment for a finding this review CLEARED is removed", () => {
+test("a comment for a finding this review CLEARED is marked for resolution, not deleted", () => {
   const fixed = finding();
   const plan = reconcileInlineComments({
     existing: [existingFor(7, fixed)],
     incoming: [],
     resolved: [inlineFingerprintOf(fixed)],
   });
-  // A comment describing a defect that has been fixed is worse than no comment:
-  // it reads as an open problem.
-  assert.deepEqual(plan.remove, [7]);
+  // A comment describing a defect that has been fixed reads as an open problem,
+  // so it is rewritten as resolved; deleting it would hide that the fix landed.
+  assert.deepEqual(plan.remove, []);
+  assert.deepEqual(plan.resolve.map((r) => r.id), [7]);
 });
 
 test("silence is NOT resolution: an unmentioned finding keeps its comment", () => {
@@ -132,7 +133,8 @@ test("the four pushes case: one comment per finding, not four", () => {
     incoming: [comment(b)],
     resolved: [inlineFingerprintOf(a)],
   });
-  assert.deepEqual(plan.remove, [1], "the fixed one's comment goes");
+  assert.deepEqual(plan.resolve.map((r) => r.id), [1], "the fixed one's comment is resolved");
+  assert.deepEqual(plan.remove, []);
   assert.deepEqual(plan.keep, [2], "the open one stays exactly where it is");
   assert.equal(plan.post.length, 0);
 });

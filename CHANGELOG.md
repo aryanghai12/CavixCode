@@ -5,6 +5,101 @@ All notable changes to Cavix are recorded here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed: reviews that found nothing, said the wrong thing, and posted when they should not have
+
+An audit against a real pull request (#3 on this repository) showed the review
+path failing in production in ways the test suite did not catch. Cavix had
+reviewed that pull request three times on the same commit. Each time its only
+finding was a "high" leaked secret: `apiKey: "byok-acme-DEMO"` on a demo line
+the pull request never touched. It said nothing about the change itself.
+
+**Why the models found nothing.** The specialist ensemble, on by default, sent
+every agent call to `claude-opus-5` / `claude-sonnet-5` whatever provider the
+workspace used. A Gemini workspace got a 404 from all seven agents. Each failure
+was counted as an abstention, so the deep path "succeeded" with zero model
+findings, and the single-model fallback never ran. Agents now run on the
+workspace's own model unless `CAVIX_MODEL_CHEAP` / `CAVIX_MODEL_FRONTIER` are set.
+A failed agent is reported as failed, and if every agent fails the error
+surfaces instead of a clean review. Three more causes are fixed:
+- the verifier dropped any unproven finding below 0.8 confidence, a second,
+  hidden bar that removed most medium findings;
+- an INCONCLUSIVE sandbox run (no Docker on the host) counted against the
+  finding;
+- the review output budget was 4096 tokens, and a truncated reply parsed as
+  "no findings". Truncated replies are now salvaged.
+
+**Review quality.**
+- A primary review pass always runs. It reads the author's description, the
+  changed files whole and line-numbered, and the open findings from earlier
+  reviews.
+- Every model sees the diff with the new-file line number printed on each line,
+  so it copies line numbers instead of computing them.
+- The prompts are rewritten around an explicit evidence bar (trigger,
+  consequence, refuted against the surrounding code) and a concrete defect
+  checklist.
+
+**False positives.**
+- Scanner findings are limited to lines the pull request added.
+- The generic secret pattern ignores placeholders, fixture paths and
+  low-entropy values.
+- A new grounding judge re-reads the code around every candidate finding and
+  drops what it refutes. It can lower severity but never raise it.
+- Findings on files the pull request does not touch are dropped.
+- Adjudication no longer merges two different bugs that share a line and a
+  category, and agreement between models gets a capped bonus. Noisy-OR had
+  turned correlated guesses into near-certainty.
+
+**Stale and duplicate reviews.** Every review now reads the pull request's live
+state first and skips it if it is closed, merged, or no longer at the job's
+commit. It also skips a commit Cavix has already reviewed, and checks state again
+just before posting. A queue drained after the host wakes from sleep no longer
+reviews merged pull requests or repeats reviews. The edge caps the Redis stream
+at about 10,000 entries.
+
+**Re-review.**
+- New findings are matched to earlier ones even when reworded.
+- An earlier finding in code that has since changed is resolved only when a
+  check against the current code says it is fixed. Changing the file is no
+  longer enough.
+- A fixed finding's inline comment is edited to "Resolved in <commit>" instead
+  of being deleted.
+
+**Visual language.** The output follows CodeRabbit's structure and markers:
+`_⚠️ Potential issue_ | _🟠 Major_` headers, a bold one-sentence headline, the fix
+as a folded `diff` against the exact lines it replaces, a committable suggestion
+only when it is safe, and folded sections for nitpicks (🧹), earlier findings
+(🔁), review details (📜) and tips (🪧). Markers come from one approved set in
+the poster; emoji in model text are stripped. The summary is always release-note
+bullets describing what the pull request changes, never a list of files. The
+walkthrough groups files into a few cohorts by purpose and adds title and
+description checks.
+
+**Output, in the shape reviewers know.**
+- "Summary by Cavix" release notes in the description.
+- A sticky walkthrough comment, edited in place, with the change table grouped
+  by cohort, a sequence diagram and the estimated effort.
+- The review body opens with "Actionable comments posted: N", followed by
+  collapsible sections:
+  - outside-diff comments
+  - nitpicks
+  - findings still open from earlier reviews
+  - findings resolved since the last review
+  - review details: commits, files processed and ignored, verification
+- Inline comments carry a kind and severity header, a one-click suggestion only
+  where it replaces exactly the right lines, the proof when verified, and a
+  prompt for AI agents.
+- The badge strip and the "scope" table are gone.
+- Reviews, check runs and the dashboard link back to the pull request. The
+  dashboard shows both "Open PR" and "Open review".
+
+**Also fixed:**
+- The diff parser read a removed `-- comment` line or an added `++i` line as a
+  file header, shifting every line number after it.
+- Bitbucket Data Center permalinks used GitHub's URL shape.
+- A review superseded before posting left its check run spinning.
+- The demo's test generator attached the SQL exploit to every finding, the bug
+  PR #3 addresses. Generators may now return `null` for "no reproduction".
+
 ### Fixed: Cavix answered with a reaction and nothing else
 
 Reported twice, and the second time made it findable: a command produced an emoji

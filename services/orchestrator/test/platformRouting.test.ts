@@ -235,13 +235,10 @@ test("files the host could not diff are NAMED on the review, never dropped quiet
   });
 
   const body = github.lastReview()!.body;
-  assert.match(body, /### Not Reviewed/);
+  assert.match(body, /\*\*2 files could not be reviewed\.\*\*/);
   assert.match(body, /vendor\/bundle\.min\.js/);
   assert.match(body, /assets\/logo\.png/);
   assert.match(body, /binary file, not reviewable line by line/);
-  // ...and the Scope module qualifies everything under it, rather than letting a
-  // clean security row read as a clean read of the whole change.
-  assert.match(body, /Diff Coverage.*2 files could not be diffed exactly/);
 });
 
 test("a host that hands over the whole diff says nothing about coverage", async () => {
@@ -253,8 +250,7 @@ test("a host that hands over the whole diff says nothing about coverage", async 
     reviewConfig: async () => ({ ...DEFAULT_REVIEW_CONFIG, verifyFindings: false, sections: ALL_SECTIONS }),
   });
   const body = github.lastReview()!.body;
-  assert.doesNotMatch(body, /Not Reviewed/);
-  assert.doesNotMatch(body, /Diff Coverage/);
+  assert.doesNotMatch(body, /could not be reviewed/);
 });
 
 // ── capabilities ────────────────────────────────────────────────────────────

@@ -26,8 +26,10 @@ export interface RecordReviewInput {
   repo: string;
   pr: number;
   title: string;
-  /** Link back to the posted review, so a dashboard row opens the pull request. */
+  /** Link back to the posted review. */
   url?: string;
+  /** Link to the pull request itself, on its host. */
+  prUrl?: string;
   findings: Finding[];
   /**
    * What the review cost and how it ran.
@@ -121,6 +123,7 @@ export function makeReviewRecorder(opts: RecorderOptions): ReviewRecorder {
       pr: input.pr,
       title: input.title,
       ...(input.url ? { url: input.url } : {}),
+      ...(input.prUrl ? { prUrl: input.prUrl } : {}),
       findings: input.findings.map(toWireFinding),
       ...(typeof input.costUsd === "number" ? { costUsd: input.costUsd } : {}),
       ...(input.model ? { model: input.model } : {}),

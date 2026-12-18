@@ -1,4 +1,5 @@
-import type { FileChange, Finding, Severity } from "@cavix/core";
+import type { ChangeCohort, FileChange, Finding, PrCheck, ReleaseNoteGroup, Severity } from "@cavix/core";
+import { cleanSuggestion, salvageArrayObjects } from "@cavix/agents";
 
 // Parsing the model's reply into structured findings. LLMs occasionally wrap JSON
 // in prose or code fences, so we extract the first balanced JSON object before
@@ -20,19 +21,40 @@ export interface ParsedReview {
   walkthrough: FileChange[];
   /** Review-effort estimate 1..5; undefined when the model gave none. */
   effort?: number;
+  effortMinutes?: number;
+  releaseNotes: ReleaseNoteGroup[];
+  changes: ChangeCohort[];
+  checks: PrCheck[];
+  /** A validated mermaid sequenceDiagram, or "" when none was given or it was unusable. */
+  diagram: string;
   findings: Finding[];
 }
 
 export function parseModelReview(text: string): ParsedReview {
   const json = extractJsonObject(text);
-  if (json === null) {
-    throw new Error("model reply contained no JSON object");
-  }
   let raw: unknown;
-  try {
-    raw = JSON.parse(json);
-  } catch (err) {
-    throw new Error(`model reply was not valid JSON: ${(err as Error).message}`);
+  if (json === null) {
+    // A reply cut off at the output limit has no closing brace. Recover what
+    // closed before the cut rather than failing the review or, worse, reading
+    // it as a clean one.
+    const findings = salvageArrayObjects(text, "findings");
+    const summary = /"summary"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text)?.[1];
+    if (findings.length === 0 && summary === undefined) {
+      throw new Error("model reply contained no JSON object");
+    }
+    raw = {
+      summary: summary !== undefined ? JSON.parse(`"${summary}"`) : "",
+      findings,
+      walkthrough: salvageArrayObjects(text, "walkthrough"),
+      changes: salvageArrayObjects(text, "changes"),
+      releaseNotes: salvageArrayObjects(text, "releaseNotes"),
+    };
+  } else {
+    try {
+      raw = JSON.parse(json);
+    } catch (err) {
+      throw new Error(`model reply was not valid JSON: ${(err as Error).message}`);
+    }
   }
   if (typeof raw !== "object" || raw === null) {
     throw new Error("model reply JSON was not an object");
@@ -75,7 +97,17 @@ export function parseModelReview(text: string): ParsedReview {
     throw new Error(`the model declined to review this change: ${summary.trim().slice(0, 300)}`);
   }
 
-  return { summary, walkthrough, effort: coerceEffort(obj.effort), findings };
+  return {
+    summary,
+    walkthrough,
+    effort: coerceEffort(obj.effort),
+    ...(coerceMinutes(obj.effortMinutes) !== undefined ? { effortMinutes: coerceMinutes(obj.effortMinutes) } : {}),
+    releaseNotes: coerceReleaseNotes(obj.releaseNotes),
+    changes: coerceChanges(obj.changes),
+    checks: coerceChecks(obj.checks),
+    diagram: coerceDiagram(obj.sequenceDiagram ?? obj.diagram),
+    findings,
+  };
 }
 
 /**
@@ -140,15 +172,17 @@ function coerceFinding(value: unknown): Finding | null {
   const confidence =
     typeof v.confidence === "number" ? clamp01(v.confidence) : 0.5;
 
+  const endLine = typeof v.endLine === "number" ? Math.trunc(v.endLine) : NaN;
+  const suggestion = cleanSuggestion(v.suggestion);
   return {
-    path,
+    path: path.trim().replace(/^[ab]\//, "").replace(/^\.\//, ""),
     line,
-    endLine: typeof v.endLine === "number" ? Math.trunc(v.endLine) : undefined,
+    ...(Number.isFinite(endLine) && endLine > line && endLine - line <= 80 ? { endLine } : {}),
     severity,
-    category: typeof v.category === "string" ? v.category : "other",
-    title,
+    category: typeof v.category === "string" && v.category.trim() !== "" ? v.category.trim().toLowerCase() : "other",
+    title: title.trim().replace(/\.$/, ""),
     body: typeof v.body === "string" ? v.body : "",
-    suggestion: typeof v.suggestion === "string" ? v.suggestion : undefined,
+    ...(suggestion !== undefined ? { suggestion } : {}),
     source: "llm",
     confidence,
   };
@@ -187,4 +221,149 @@ export function extractJsonObject(text: string): string | null {
     }
   }
   return null;
+}
+
+const RELEASE_CATEGORIES = [
+  "New Features", "Bug Fixes", "Improvements", "Performance", "Security", "Refactor", "Tests", "Documentation", "Chores",
+];
+
+function coerceReleaseNotes(value: unknown): ReleaseNoteGroup[] {
+  if (!Array.isArray(value)) return [];
+  const byCat = new Map<string, string[]>();
+  for (const g of value) {
+    if (typeof g !== "object" || g === null) continue;
+    const v = g as Record<string, unknown>;
+    const raw = typeof v.category === "string" ? v.category.trim() : "";
+    const category = RELEASE_CATEGORIES.find((c) => c.toLowerCase() === raw.toLowerCase()) ?? (raw || "Changes");
+    const items = (Array.isArray(v.items) ? v.items : [])
+      .filter((i): i is string => typeof i === "string" && i.trim() !== "")
+      .map((i) => i.trim());
+    if (items.length === 0) continue;
+    byCat.set(category, [...(byCat.get(category) ?? []), ...items].slice(0, 12));
+  }
+  const order = (c: string) => {
+    const i = RELEASE_CATEGORIES.indexOf(c);
+    return i === -1 ? RELEASE_CATEGORIES.length : i;
+  };
+  return [...byCat.entries()]
+    .sort((a, b) => order(a[0]) - order(b[0]))
+    .map(([category, items]) => ({ category, items }));
+}
+
+function coerceChanges(value: unknown): ChangeCohort[] {
+  if (!Array.isArray(value)) return [];
+  const out: ChangeCohort[] = [];
+  for (const c of value) {
+    if (typeof c !== "object" || c === null) continue;
+    const v = c as Record<string, unknown>;
+    const files = (Array.isArray(v.files) ? v.files : [])
+      .filter((f): f is string => typeof f === "string" && f.trim() !== "")
+      .map((f) => f.trim().replace(/^[ab]\//, ""));
+    const summary = typeof v.summary === "string" ? v.summary.trim() : "";
+    if (files.length === 0 || summary === "") continue;
+    const label = typeof v.label === "string" ? v.label.trim() : "";
+    out.push({ label, files, summary });
+  }
+  return out;
+}
+
+function coerceMinutes(value: unknown): number | undefined {
+  const n = typeof value === "number" ? Math.round(value) : NaN;
+  if (!Number.isFinite(n) || n < 1 || n > 600) return undefined;
+  return n;
+}
+
+/**
+ * Accept a model-drawn diagram only when it is plainly a mermaid
+ * sequenceDiagram of a sane size. A broken diagram renders as an error box on
+ * the pull request, which is worse than no diagram.
+ */
+function coerceDiagram(value: unknown): string {
+  if (typeof value !== "string") return "";
+  let d = value.trim();
+  const fence = /^```(?:mermaid)?\s*\n([\s\S]*?)\n?```$/.exec(d);
+  if (fence) d = fence[1].trim();
+  if (!/^sequenceDiagram\b/.test(d)) return "";
+  const lines = d.split("\n");
+  if (lines.length < 3 || lines.length > 60) return "";
+  if (!lines.some((l) => /-+>>?|--?[x)]/.test(l))) return "";
+  if (/```|<script|javascript:/i.test(d)) return "";
+  return d;
+}
+
+export interface JudgeVerdict {
+  id: number;
+  verdict: "confirmed" | "rejected" | "uncertain";
+  severity?: Severity;
+  line?: number;
+  reason: string;
+}
+
+/** Parse the judge's reply. Unknown or missing ids are simply absent. */
+export function parseJudgeReply(text: string): JudgeVerdict[] {
+  const json = extractJsonObject(text);
+  if (!json) throw new Error("judge reply contained no JSON object");
+  const raw = JSON.parse(json) as Record<string, unknown>;
+  const list = Array.isArray(raw.verdicts) ? raw.verdicts : [];
+  const out: JudgeVerdict[] = [];
+  for (const v of list) {
+    if (typeof v !== "object" || v === null) continue;
+    const o = v as Record<string, unknown>;
+    const id = typeof o.id === "number" ? Math.trunc(o.id) : NaN;
+    const verdict = String(o.verdict ?? "").toLowerCase();
+    if (!Number.isFinite(id) || !["confirmed", "rejected", "uncertain"].includes(verdict)) continue;
+    const severity = VALID_SEVERITIES.has(String(o.severity)) ? (o.severity as Severity) : undefined;
+    const line = typeof o.line === "number" && o.line >= 1 ? Math.trunc(o.line) : undefined;
+    out.push({
+      id,
+      verdict: verdict as JudgeVerdict["verdict"],
+      ...(severity ? { severity } : {}),
+      ...(line ? { line } : {}),
+      reason: typeof o.reason === "string" ? o.reason.trim() : "",
+    });
+  }
+  return out;
+}
+
+export interface ResolutionResult {
+  id: number;
+  status: "fixed" | "open";
+  line?: number;
+  reason: string;
+}
+
+export function parseResolutionReply(text: string): ResolutionResult[] {
+  const json = extractJsonObject(text);
+  if (!json) throw new Error("resolution reply contained no JSON object");
+  const raw = JSON.parse(json) as Record<string, unknown>;
+  const list = Array.isArray(raw.results) ? raw.results : [];
+  const out: ResolutionResult[] = [];
+  for (const v of list) {
+    if (typeof v !== "object" || v === null) continue;
+    const o = v as Record<string, unknown>;
+    const id = typeof o.id === "number" ? Math.trunc(o.id) : NaN;
+    const status = String(o.status ?? "").toLowerCase();
+    if (!Number.isFinite(id) || (status !== "fixed" && status !== "open")) continue;
+    const line = typeof o.line === "number" && o.line >= 1 ? Math.trunc(o.line) : undefined;
+    out.push({ id, status, ...(line ? { line } : {}), reason: typeof o.reason === "string" ? o.reason.trim() : "" });
+  }
+  return out;
+}
+
+function coerceChecks(value: unknown): PrCheck[] {
+  if (!Array.isArray(value)) return [];
+  const out: PrCheck[] = [];
+  for (const c of value) {
+    if (typeof c !== "object" || c === null) continue;
+    const v = c as Record<string, unknown>;
+    const name = typeof v.name === "string" ? v.name.trim() : "";
+    const status = String(v.status ?? "").toLowerCase();
+    if (!name || !["pass", "fail", "inconclusive"].includes(status)) continue;
+    out.push({
+      name: name.slice(0, 60),
+      status: status as PrCheck["status"],
+      explanation: typeof v.explanation === "string" ? v.explanation.trim().slice(0, 400) : "",
+    });
+  }
+  return out.slice(0, 6);
 }

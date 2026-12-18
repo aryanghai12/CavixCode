@@ -85,3 +85,57 @@ test("parseModelReview: a reply with no walkthrough is still a valid review", ()
 test("parseModelReview: throws on totally non-JSON reply", () => {
   assert.throws(() => parseModelReview("I could not analyze this."), /no JSON object/);
 });
+
+test("parseModelReview: a reply cut off at the output limit keeps every finding that closed", () => {
+  const full = JSON.stringify({
+    summary: "Adds refunds.",
+    findings: [
+      { path: "a.js", line: 3, severity: "high", category: "correctness", title: "First", body: "b", confidence: 0.9 },
+      { path: "a.js", line: 9, severity: "high", category: "correctness", title: "Second", body: "b", confidence: 0.9 },
+    ],
+  });
+  const cut = full.slice(0, full.indexOf('"Second"') + 4);
+  const parsed = parseModelReview(cut);
+  assert.equal(parsed.summary, "Adds refunds.");
+  assert.deepEqual(parsed.findings.map((f) => f.title), ["First"]);
+});
+
+test("parseModelReview: release notes, change cohorts and a diagram are read and validated", () => {
+  const parsed = parseModelReview(
+    JSON.stringify({
+      summary: "s",
+      releaseNotes: [{ category: "bug fixes", items: ["Refunds no longer double-charge."] }, { category: "Tests", items: [] }],
+      changes: [{ label: "Refunds", files: ["b/src/refund.js"], summary: "Calls refund." }, { label: "x", files: [], summary: "dropped" }],
+      sequenceDiagram: "```mermaid\nsequenceDiagram\n  A->>B: call()\n  B-->>A: ok\n```",
+      effortMinutes: 20,
+      findings: [],
+    }),
+  );
+  assert.deepEqual(parsed.releaseNotes, [{ category: "Bug Fixes", items: ["Refunds no longer double-charge."] }]);
+  assert.deepEqual(parsed.changes, [{ label: "Refunds", files: ["src/refund.js"], summary: "Calls refund." }]);
+  assert.match(parsed.diagram, /^sequenceDiagram\n/);
+  assert.equal(parsed.effortMinutes, 20);
+  assert.equal(parseModelReview(JSON.stringify({ summary: "s", sequenceDiagram: "graph TD; A-->B", findings: [] })).diagram, "", "only a sequence diagram is accepted");
+});
+
+test("parseModelReview: a suggestion is stripped of fences and line-number prefixes, and a diff is refused", () => {
+  const mk = (suggestion: string) =>
+    parseModelReview(JSON.stringify({ summary: "s", findings: [{ path: "a.js", line: 3, title: "t", suggestion }] })).findings[0].suggestion;
+  assert.equal(mk("```js\n  return x;\n```"), "  return x;");
+  assert.equal(mk("12 + |   return x;\n13   |   y();"), "  return x;\n  y();");
+  assert.equal(mk("@@ -1 +1 @@\n-a\n+b"), undefined);
+});
+
+test("parseModelReview: title and description checks are read, and malformed ones dropped", () => {
+  const parsed = parseModelReview(
+    JSON.stringify({
+      summary: "s",
+      checks: [
+        { name: "Title check", status: "PASS", explanation: "Matches the change." },
+        { name: "Description check", status: "maybe", explanation: "x" },
+      ],
+      findings: [],
+    }),
+  );
+  assert.deepEqual(parsed.checks, [{ name: "Title check", status: "pass", explanation: "Matches the change." }]);
+});

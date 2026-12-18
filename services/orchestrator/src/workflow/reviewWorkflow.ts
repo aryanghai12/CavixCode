@@ -7,16 +7,23 @@ import {
   type ReviewJob,
   type Severity,
 } from "@cavix/core";
-import type { ReviewPlatform, PostedReview, PullRef } from "../github/client.ts";
+import type { ReviewPlatform, PostedReview, PullMeta, PullRef } from "../github/client.ts";
 import { CHECK_NAME, refFromJob } from "../github/client.ts";
 import type { Reviewer } from "../reviewer/reviewer.ts";
 import {
   buildCheckOutput,
   buildPullDescription,
+  buildResolvedComment,
   buildReviewSubmission,
+  buildWalkthroughComment,
+  pullUrl,
+  WALKTHROUGH_MARKER,
   type ReviewDelta,
 } from "../poster/poster.ts";
 import { reconcileInlineComments } from "../poster/comments.ts";
+import { adjudicate } from "@cavix/adjudicator";
+import { renderFilesForModel } from "@cavix/pipeline";
+import type { Finding, ReviewResult } from "@cavix/core";
 import type { VerifyStep } from "../verify/verify.ts";
 import { preMergeUnavailable, runPreMergeChecks, type PreMergeResult } from "../policy/preMerge.ts";
 import { changedPaths, fetchSources, MAX_SOURCE_FILES } from "../sources.ts";
@@ -44,6 +51,9 @@ import {
   dismissAll,
   scopeFor,
   openInSkippedFiles,
+  matchPriorFindings,
+  fingerprintOf,
+  fileDigests,
   type ReviewScope,
   HEARTBEAT_EVERY_MS,
   type LedgerEntry,
@@ -56,6 +66,78 @@ import type { BlastRadiusStep } from "../orggraph/blastRadius.ts";
 import type { GraphIndexer } from "../orggraph/indexer.ts";
 import type { RegressionStep } from "../telemetry/regression.ts";
 import type { CiIngestStep } from "../telemetry/ingest.ts";
+
+/**
+ * The head content of files, read at most once per review.
+ *
+ * Every pass needs the same handful of files (the primary reviewer, the
+ * specialists, the judge, the resolution check, the sandbox) and each one used
+ * to fetch them itself. Per review, never shared: built inside runReview and
+ * thrown away with it.
+ */
+class FileCache {
+  private readonly cache = new Map<string, string | null>();
+  private readonly platform: ReviewPlatform;
+  private readonly ref: PullRef;
+  constructor(platform: ReviewPlatform, ref: PullRef) {
+    this.platform = platform;
+    this.ref = ref;
+  }
+
+  /** Read these paths (bounded), returning the ones that exist. */
+  async many(paths: string[], max: number): Promise<Array<{ path: string; content: string }>> {
+    const wanted = [...new Set(paths)].slice(0, max);
+    const todo = wanted.filter((p) => !this.cache.has(p));
+    if (todo.length > 0) {
+      const got = await fetchSources(this.platform, this.ref, todo, todo.length);
+      const found = new Map(got.map((f) => [f.path, f.content]));
+      for (const p of todo) this.cache.set(p, found.get(p) ?? null);
+    }
+    return wanted
+      .map((p) => ({ path: p, content: this.cache.get(p) }))
+      .filter((f): f is { path: string; content: string } => typeof f.content === "string");
+  }
+
+  /** What has already been read, or null. Synchronous for the model passes. */
+  peek(path: string): string | null {
+    return this.cache.get(path) ?? null;
+  }
+}
+
+/**
+ * Keep model findings that point at files in the diff, repairing near misses.
+ * Tool, policy and telemetry findings are left alone: they come from files the
+ * pipeline itself read, or are about the pipeline rather than a file.
+ */
+export function groundPaths(findings: Finding[], diff: string): { kept: Finding[]; dropped: Finding[] } {
+  const paths = parseUnifiedDiff(diff).map((f) => f.path).filter((p) => p !== "");
+  const inDiff = new Set(paths);
+  const kept: Finding[] = [];
+  const dropped: Finding[] = [];
+  for (const f of findings) {
+    if (f.source !== "llm" || f.agent === "cross-repo" || inDiff.has(f.path)) {
+      kept.push(f);
+      continue;
+    }
+    const clean = f.path.replace(/^\/+/, "").replace(/^[ab]\//, "");
+    if (inDiff.has(clean)) {
+      kept.push({ ...f, path: clean });
+      continue;
+    }
+    const candidates = paths.filter((p) => p.endsWith(`/${clean}`) || clean.endsWith(`/${p}`));
+    if (candidates.length === 1) kept.push({ ...f, path: candidates[0] });
+    else dropped.push(f);
+  }
+  return { kept, dropped };
+}
+
+/** Still-open earlier findings, one line each, for the primary prompt. */
+function priorFindingsList(entries: LedgerEntry[]): string {
+  return entries
+    .slice(0, 40)
+    .map((e) => `- ${e.path}:${e.line} [${e.severity}] ${e.title}`)
+    .join("\n");
+}
 
 /** How many alternative models to try before giving up. Each try is a real call. */
 const MAX_HEAL_ATTEMPTS = 5;
@@ -507,17 +589,82 @@ export async function runReview(
   // one of the roadmap's product metrics and nothing was measuring it.
   const startedAt = Date.now();
 
-  // Step 0 — command jobs carry no commit (issue_comment has none), so resolve
-  // the PR's current head before anything that needs it. Posting a review with an
-  // empty commit_id is a 422.
-  if (!ref.headSha) {
-    const meta = await deps.github.getPull(ref);
-    if (!meta.headSha) throw new Error(`could not resolve head commit for ${job.repo}#${job.pr_number}`);
-    ref.headSha = meta.headSha;
-    if (!job.title) job.title = meta.title;
-    log.info("resolved head commit for command job", { repo: job.repo, pr: job.pr_number, head: ref.headSha });
+  // Step 0 — read the pull request as it is NOW, before anything else.
+  //
+  // A job is a message about the past: "commit X was pushed". By the time it is
+  // processed the pull request may have been merged, closed, or pushed to again.
+  // On a host that sleeps between requests the gap is the whole sleep: the
+  // queue fills while the service is down and drains the moment it wakes, and
+  // every one of those jobs used to run, which is how merged pull requests got
+  // fresh reviews minutes after somebody opened the dashboard. So the live
+  // state decides, not the job.
+  //
+  // Command jobs also need this for the head commit: an issue_comment carries
+  // none, and posting a review with an empty commit_id is a 422.
+  const humanAsked = isCommandJob(job);
+  let live: PullMeta | undefined;
+  try {
+    live = await deps.github.getPull(ref);
+  } catch (err) {
+    if (!ref.headSha) throw err;
+    // The job already names its commit, so the review can proceed; the
+    // pre-post check below tries again before anything is written.
+    log.info("could not read the pull request's live state; continuing with the job's commit", {
+      repo: job.repo,
+      pr: job.pr_number,
+      err: (err as Error).message,
+    });
+  }
+  if (live) {
+    const state = (live.state || "open").toLowerCase();
+    if (state !== "open") {
+      log.info("skipped: the pull request is no longer open", { repo: job.repo, pr: job.pr_number, state });
+      if (humanAsked) {
+        await say(deps, job, ref, `**Cavix did not review this pull request:** it is ${state === "merged" ? "merged" : "closed"}.`);
+      }
+      return emptyOutcome(0, `the pull request is ${state}`);
+    }
+    if (!humanAsked && ref.headSha && live.headSha && live.headSha !== ref.headSha) {
+      // A newer push exists. Its own job reviews it; this one would only post
+      // findings anchored to a commit that is no longer the head.
+      log.info("skipped: a newer commit has been pushed since this job was queued", {
+        repo: job.repo,
+        pr: job.pr_number,
+        job_head: ref.headSha,
+        live_head: live.headSha,
+      });
+      return emptyOutcome(0, "superseded by a newer commit");
+    }
+    if (!ref.headSha) {
+      if (!live.headSha) throw new Error(`could not resolve head commit for ${job.repo}#${job.pr_number}`);
+      ref.headSha = live.headSha;
+      log.info("resolved head commit for command job", { repo: job.repo, pr: job.pr_number, head: ref.headSha });
+    }
+    if (!job.title) job.title = live.title;
+  } else if (!ref.headSha) {
+    throw new Error(`could not resolve head commit for ${job.repo}#${job.pr_number}`);
   }
   const base = { repo: job.repo, pr: job.pr_number, head: ref.headSha };
+  const authorDescription = stripCavixBlocks(live?.body ?? "");
+
+  // Step 0z — never review the same commit twice on our own initiative.
+  //
+  // Redelivered webhooks, a reopened pull request, a queue replay after a
+  // restart and BullMQ's stalled-job recovery all arrive as a fresh job for a
+  // commit Cavix has already reviewed. The edge's dedupe window lives in memory
+  // and does not survive a restart, so this is checked here, against what is
+  // actually on the pull request. A human asking again always runs.
+  if (!humanAsked && !overrides.fresh) {
+    try {
+      const mine = await deps.github.listOwnReviews(ref);
+      if (mine.some((r) => r.commitId && r.commitId === ref.headSha)) {
+        log.info("skipped: Cavix already reviewed this commit", base);
+        return emptyOutcome(0, "this commit was already reviewed");
+      }
+    } catch {
+      // Could not tell. Reviewing twice is the smaller failure.
+    }
+  }
 
   // Step 0a — take the single in-flight review slot for this pull request.
   //
@@ -531,9 +678,6 @@ export async function runReview(
   // about a second, genuinely new event arriving mid-review.
   const runRef = { org: overrides.org || job.org, repo: job.repo, pr: job.pr_number };
   const runId = `${job.idempotency_key || ref.headSha}-${startedAt}`;
-  // A person typed "@cavixcode review". Coalescing is for webhooks that arrive
-  // twice; it must never turn away somebody who is standing there waiting.
-  const humanAsked = isCommandJob(job);
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   if (deps.runs) {
     const outcome = await deps.runs.claim(runRef, {
@@ -747,7 +891,14 @@ export async function runReview(
   }
 
   const modelOverride = overrides.model ? { model: overrides.model } : {};
-  const proseInput = { org, title: job.title, diff, tone: config.tone, ...modelOverride };
+  const proseInput = {
+    org,
+    title: job.title,
+    diff,
+    tone: config.tone,
+    ...(authorDescription ? { description: authorDescription } : {}),
+    ...modelOverride,
+  };
 
   // "@cavixcode summary" asked for the description and nothing else. One cheap
   // pass produces it: no findings, no ensemble, no sandbox. Handled before the
@@ -758,41 +909,166 @@ export async function runReview(
     return await runSummaryOnly(job, ref, deps, config, prose, diff, check, log);
   }
 
+  // The changed files at head, read ONCE for every pass that needs them: the
+  // primary reviewer and the specialists read them whole for context, the
+  // judge reads windows around each finding, the resolution check reads the
+  // code an earlier finding pointed at.
+  const files = new FileCache(deps.github, ref);
+  const sourceFiles = await files.many(changedPaths(attentionDiff), MAX_SOURCE_FILES);
+
+  // What earlier reviews raised and is still open, so the primary pass does not
+  // spend its answer re-raising them in new words.
+  let priorLedger: Awaited<ReturnType<LedgerClient["fetch"]>> | undefined;
+  if (deps.ledger) {
+    try {
+      priorLedger = await deps.ledger.fetch({ org, repo: job.repo, pr: job.pr_number });
+    } catch {
+      priorLedger = undefined;
+    }
+  }
+  const priorOpen = priorLedger?.known ? openEntries(priorLedger.ledger) : [];
+
+  // Step 3 — read the change. Two passes in parallel:
+  //
+  //   the PRIMARY review: one strong reviewer over the whole change, with the
+  //   author's description, the changed files whole and line-numbered, and the
+  //   findings already open. It finds most of what matters, and it writes the
+  //   walkthrough, the change table and the release notes.
+  //
+  //   the DEEP pipeline (stages 3 to 9): scanners on the added lines, the call
+  //   graph, assembled cross-file context and seven specialists.
+  //
+  // The deep path fails soft into the primary pass alone. The primary pass is
+  // the review: if it fails and the deep path succeeded, a summary-only call
+  // writes the prose; if both fail, the error reaches the person.
+  const primaryInput = {
+    ...proseInput,
+    diff: attentionDiff,
+    files: renderFilesForModel(sourceFiles, attentionDiff, 70_000),
+    ...(priorOpen.length > 0 ? { priorFindings: priorFindingsList(priorOpen) } : {}),
+  };
   const deep = deps.deepReview;
   let signals: DeepReviewResult | undefined;
-  let result;
+  // When a re-review was narrowed to what the push touched, the primary pass
+  // sees only part of the change, and the description must describe all of it.
+  // The prose then comes from its own pass over the whole diff.
+  const narrowed = attentionDiff !== diff;
+  const [primarySettled, deepSettled, proseSettled] = await Promise.allSettled([
+    deps.reviewer.review(primaryInput),
+    deep
+      ? deep({
+          org,
+          title: job.title,
+          diff: attentionDiff,
+          ref,
+          thresholdByCategory: config.thresholdByCategory,
+          sources: sourceFiles,
+        })
+      : Promise.resolve(undefined),
+    narrowed ? deps.reviewer.summarise(proseInput) : Promise.resolve(undefined),
+  ]);
+  if (deepSettled.status === "fulfilled") {
+    signals = deepSettled.value;
+  } else {
+    metrics.stageFailed("deep_review");
+    log.error("deep review failed; continuing with the primary review alone", {
+      ...base,
+      err: (deepSettled.reason as Error)?.message,
+    });
+  }
 
-  if (deep) {
-    try {
-      const [pipeline, prose] = await Promise.all([
-        // Stage 12 closes here. The per-category bars this workspace taught
-        // Cavix came back on the review-config fetch above, which every review
-        // already makes, so feeding them in costs nothing: no extra call, no
-        // extra latency, and an empty object when there is nothing learned yet.
-        deep({ org, title: job.title, diff: attentionDiff, ref, thresholdByCategory: config.thresholdByCategory }),
-        deps.reviewer.summarise(proseInput),
-      ]);
-      signals = pipeline;
-      result = { ...prose, findings: pipeline.findings, costUsd: prose.costUsd + pipeline.costUsd };
-    } catch (err) {
-      // The deep path reads files through the API and fans out to seven models.
-      // Plenty can go wrong there that has nothing to do with this pull request,
-      // and none of it is worth the customer's review.
-      metrics.stageFailed("deep_review");
-      log.error("deep review failed; falling back to the single-model pass", {
+  let result: ReviewResult;
+  if (primarySettled.status === "fulfilled") {
+    result = primarySettled.value;
+    if (signals) {
+      // One finding list from both passes: duplicates merge, agreement raises
+      // confidence, anything under the bar is dropped.
+      const merged = adjudicate([...signals.findings, ...result.findings], {
+        ...(Object.keys(config.thresholdByCategory ?? {}).length > 0
+          ? { thresholdByCategory: config.thresholdByCategory }
+          : {}),
+      });
+      result = { ...result, findings: merged.findings, costUsd: result.costUsd + signals.costUsd };
+    } else {
+      result = { ...result, findings: adjudicate(result.findings).findings };
+    }
+  } else if (signals) {
+    log.error("primary review failed; using the deep pipeline's findings with a summary-only pass", {
+      ...base,
+      err: (primarySettled.reason as Error)?.message,
+    });
+    const prose = await deps.reviewer.summarise(proseInput);
+    result = { ...prose, findings: signals.findings, costUsd: prose.costUsd + signals.costUsd };
+  } else {
+    throw primarySettled.reason;
+  }
+  if (narrowed && proseSettled.status === "fulfilled" && proseSettled.value) {
+    const prose = proseSettled.value;
+    result = {
+      ...result,
+      summary: prose.summary,
+      walkthrough: prose.walkthrough,
+      effort: prose.effort,
+      ...(prose.effortMinutes !== undefined ? { effortMinutes: prose.effortMinutes } : {}),
+      ...(prose.releaseNotes ? { releaseNotes: prose.releaseNotes } : {}),
+      ...(prose.changes ? { changes: prose.changes } : {}),
+      ...(prose.checks ? { checks: prose.checks } : {}),
+      ...(prose.diagram ? { diagram: prose.diagram } : {}),
+      costUsd: result.costUsd + prose.costUsd,
+    };
+  }
+
+  // Step 3a0 — every model finding must point at a file this pull request
+  // changed. A path the model got slightly wrong is repaired when it matches
+  // exactly one changed file; a path that matches none is an invented file and
+  // the finding is dropped rather than posted "outside the diff".
+  {
+    const grounded = groundPaths(result.findings, diff);
+    for (const d of grounded.dropped) {
+      log.info("finding dropped: it names a file this pull request does not change", { ...base, path: d.path, title: d.title });
+    }
+    result = { ...result, findings: grounded.kept };
+  }
+
+  // Step 3a — the grounding judge. Every candidate is re-read against the code
+  // around it by a separate, skeptical pass that tries to refute it. This is
+  // where most false positives die: the guard two lines up, the placeholder
+  // that is not a secret, the caller that already handles the error.
+  let refutedCount = 0;
+  if (result.findings.length > 0) {
+    const missing = [...new Set(result.findings.map((f) => f.path))];
+    await files.many(missing, MAX_SOURCE_FILES * 2);
+    const judged = await deps.reviewer.judge({
+      org,
+      title: job.title,
+      diff,
+      findings: result.findings,
+      fileContent: (path) => files.peek(path),
+      ...modelOverride,
+    });
+    result = { ...result, findings: judged.findings, costUsd: result.costUsd + judged.costUsd };
+    refutedCount = judged.rejected.length;
+    if (!judged.judged) {
+      metrics.stageFailed("grounding");
+      log.error("grounding judge could not run; posting adjudicated findings unjudged", base);
+    }
+    for (const r of judged.rejected) {
+      log.info("finding refuted against the code", {
         ...base,
-        err: (err as Error).message,
+        path: r.finding.path,
+        line: r.finding.line,
+        title: r.finding.title,
+        reason: r.reason,
       });
     }
   }
-
-  if (!result) result = await deps.reviewer.review(proseInput);
 
   log.info("review complete", {
     ...base,
     org,
     mode,
-    path: signals ? "deep" : "single-model",
+    path: signals ? "primary+deep" : "primary",
+    refuted: refutedCount,
     findings: result.findings.length,
     ...(signals
       ? {
@@ -989,15 +1265,66 @@ export async function runReview(
   let historyRewritten = false;
   let reviewDelta: ReviewDelta | undefined;
   let nextLedger: ReturnType<typeof reconcile>["ledger"] | undefined;
+  let resolutionCost = 0;
   if (deps.ledger) {
     try {
-      const state = await deps.ledger.fetch({ org, repo: job.repo, pr: job.pr_number });
+      const state = priorLedger ?? (await deps.ledger.fetch({ org, repo: job.repo, pr: job.pr_number }));
       ledgerKnown = state.known;
+
+      // Identity first: a finding this review raised that an earlier review
+      // already raised, perhaps reworded, takes the earlier identity. Without
+      // this the old one looked fixed and the new one looked new, every push.
+      result = { ...result, findings: matchPriorFindings(state.ledger.entries, result.findings) };
+
+      // Then resolution, decided on the CODE. For each open finding this review
+      // did not raise again, in a file whose change has moved since it was
+      // raised, ask whether the problem is still there. "The file changed" is
+      // not "the bug was fixed": an edit on line 300 used to clear a finding on
+      // line 12.
+      let verdicts: Map<string, "fixed" | "open"> | undefined;
+      const raisedNow = new Set(result.findings.map((f) => fingerprintOf(f)));
+      const digests = fileDigests(diff);
+      const candidates = openEntries(state.ledger).filter(
+        (e) => !raisedNow.has(e.fingerprint) && digests.has(e.path) && digests.get(e.path) !== e.fileDigest,
+      );
+      if (candidates.length > 0 && !(job.base_sha && state.ledger.lastBaseSha && job.base_sha !== state.ledger.lastBaseSha)) {
+        try {
+          await files.many(candidates.map((e) => e.path), MAX_SOURCE_FILES * 2);
+          let deltaForCheck = "";
+          if (state.ledger.lastHeadSha && state.ledger.lastHeadSha !== ref.headSha && deps.github.fetchCompareDiff) {
+            deltaForCheck = await deps.github.fetchCompareDiff(ref, state.ledger.lastHeadSha, ref.headSha).catch(() => "");
+          }
+          const checked = await deps.reviewer.checkResolved({
+            org,
+            entries: candidates,
+            fileContent: (path) => files.peek(path),
+            deltaDiff: deltaForCheck,
+            ...modelOverride,
+          });
+          resolutionCost = checked.costUsd;
+          verdicts = new Map([...checked.verdicts].map(([fp, v]) => [fp, v.status]));
+          log.info("checked earlier findings against the current code", {
+            ...base,
+            checked: candidates.length,
+            fixed: [...checked.verdicts.values()].filter((v) => v.status === "fixed").length,
+          });
+        } catch (err) {
+          // Falls back to the digest rule, which is what every review did
+          // before this check existed.
+          metrics.stageFailed("resolution_check");
+          log.info("could not check earlier findings against the code; using the file-change rule", {
+            ...base,
+            err: (err as Error).message,
+          });
+        }
+      }
+
       const folded = reconcile({
         prior: state.ledger,
         findings: result.findings,
         diff,
         headSha: ref.headSha,
+        ...(verdicts ? { verdicts } : {}),
         // The history, so a REBASE is not mistaken for the author fixing
         // everything. After a rebase every hunk differs because the base moved,
         // so on file digests alone every open finding clears at once without a
@@ -1105,28 +1432,27 @@ export async function runReview(
     }
   }
 
-  // The host as well as the coordinates. Without it every permalink in the
-  // review was built against a hardcoded github.com, so a GitLab or Bitbucket
-  // reader clicking a finding's line number left for a repository that does not
-  // exist, and a GitHub Enterprise reader left their own network.
+  if (resolutionCost > 0) result = { ...result, costUsd: result.costUsd + resolutionCost };
+
+  // The host as well as the coordinates, and the pull request number, so every
+  // file, line and commit in the review links to the right place and the review
+  // links back to the pull request it is about.
   const linkRef = {
     owner: ref.owner,
     repo: ref.repo,
+    number: ref.number,
     headSha: ref.headSha,
+    ...(live?.baseSha || job.base_sha ? { baseSha: live?.baseSha || job.base_sha } : {}),
     host: deps.github.webUrl,
     platform: deps.github.platform,
   };
 
-  // Step 4 — the summary goes in the PR DESCRIPTION, where a reviewer reads it
-  // first and where it cannot scroll away. Attempted BEFORE the review is posted
-  // so that if it fails (fork PRs, revoked permission) the summary can fall back
   // Step 3z — the last chance to stop.
   //
   // Everything above is computation and costs the customer tokens; everything
   // below writes to their pull request. If a newer commit arrived while this was
-  // running, this review's findings are anchored to a commit that no longer
-  // exists, so posting them would put comments on whatever code has since moved
-  // into those line numbers. Throwing the work away is the cheap option.
+  // running, or the pull request was merged or closed in the meantime, posting
+  // would put a stale review on it. Throwing the work away is the cheap option.
   if (deps.runs) {
     const mine = await deps.runs.stillMine(runRef, runId);
     if (!mine) {
@@ -1135,18 +1461,36 @@ export async function runReview(
         run: runId,
       });
       metrics.review("superseded");
-      return emptyOutcome(check.runId);
+      await check.finish(ref, "neutral", "Superseded by a newer commit", "A newer commit was pushed while this review ran. Cavix reviews the newest commit instead.");
+      return emptyOutcome(check.runId, "superseded by a newer commit");
     }
-    // From here the run is uninterruptible. A pull request carrying three inline
-    // comments and no review body is worse than a late review.
-    await deps.runs.beginPosting(runRef, runId);
   }
+  try {
+    const now = await deps.github.getPull(ref);
+    const nowState = (now.state || "open").toLowerCase();
+    const moved = !humanAsked && now.headSha && now.headSha !== ref.headSha;
+    if (nowState !== "open" || moved) {
+      const why = nowState !== "open" ? `the pull request was ${nowState} while it was being reviewed` : "a newer commit was pushed while it was being reviewed";
+      log.info("discarding this review before it posted", { ...base, why });
+      metrics.review("superseded");
+      await check.finish(ref, "neutral", "Review discarded", `Cavix did not post this review: ${why}.`);
+      if (heartbeat) clearInterval(heartbeat);
+      if (deps.runs) await deps.runs.finish(runRef, runId, "completed");
+      return emptyOutcome(check.runId, why);
+    }
+  } catch {
+    // Could not re-read. The pull request was open a moment ago; post.
+  }
+  // From here the run is uninterruptible. A pull request carrying three inline
+  // comments and no review body is worse than a late review.
+  if (deps.runs) await deps.runs.beginPosting(runRef, runId);
 
-  // into the review comment instead of being lost.
+  // Step 4 — "Summary by Cavix" goes in the PR description, where a reviewer
+  // reads it first. Attempted before the review so that, when it cannot be
+  // written (a fork PR, a revoked permission), the summary folds into the
+  // walkthrough comment instead of being lost.
   let descriptionUpdated = false;
-  // With both the summary and the walkthrough switched off there is nothing to
-  // put there, and editing someone's description to add a heading is rude.
-  const summaryHasContent = config.sections.summary || config.sections.changedFiles;
+  const summaryHasContent = config.sections.summary;
   if (deps.summaryInDescription !== false && config.summaryInDescription && summaryHasContent) {
     try {
       const meta = await deps.github.getPull(ref);
@@ -1162,6 +1506,38 @@ export async function runReview(
       });
     }
   }
+
+  // Step 4b — the walkthrough: one sticky comment, edited in place on every
+  // push, carrying the change table, the sequence diagram and the effort
+  // estimate. Posted before the review so the conversation reads top-down:
+  // what the change is, then what is wrong with it.
+  let walkthroughUrl = "";
+  let walkthroughPosted = false;
+  const wantsWalkthrough =
+    config.sections.changedFiles || config.sections.sequenceDiagram || config.sections.reviewEffort || !descriptionUpdated;
+  if (wantsWalkthrough) {
+    try {
+      const body = buildWalkthroughComment(result, diff, {
+        ref: linkRef,
+        sections: config.sections,
+        ...(signals?.trace ? { trace: signals.trace } : {}),
+        includeSummary: !descriptionUpdated && config.sections.summary,
+      });
+      const existing = await deps.github.findComment(ref, WALKTHROUGH_MARKER);
+      if (existing) {
+        if (existing.body !== body) await deps.github.updateComment(ref, existing.id, body);
+        walkthroughUrl = pullUrl(linkRef) ? `${pullUrl(linkRef)}#issuecomment-${existing.id}` : "";
+      } else {
+        const created = await deps.github.createComment(ref, body);
+        walkthroughUrl = created.htmlUrl;
+      }
+      walkthroughPosted = true;
+    } catch (err) {
+      metrics.stageFailed("walkthrough");
+      log.error("could not post the walkthrough comment; it folds into the review", { ...base, err: (err as Error).message });
+    }
+  }
+  if (deps.github.platform !== "github") walkthroughUrl = "";
 
   // Step 5 — post the review itself: findings, anchored to their lines.
   //
@@ -1189,7 +1565,10 @@ export async function runReview(
   }
   const posterOpts = {
     ref: linkRef,
-    includeSummary: !descriptionUpdated && summaryHasContent,
+    includeSummary: !descriptionUpdated && !walkthroughPosted && summaryHasContent,
+    refutedCount,
+    ...(filtered.dropped.length > 0 ? { excludedFiles: filtered.dropped } : {}),
+    ...(walkthroughUrl ? { walkthroughUrl } : {}),
     suppressedCount,
     preMerge,
     requestChanges,
@@ -1306,11 +1685,25 @@ export async function runReview(
             // A comment we could not remove is clutter, not a wrong verdict.
           }
         }
+        // A fixed finding's comment is marked resolved where it stands, so the
+        // thread shows the fix landing. Hosts that cannot edit delete it.
+        for (const r of plan.resolve) {
+          try {
+            if (deps.github.updateReviewComment) {
+              await deps.github.updateReviewComment(ref, r.id, buildResolvedComment(r.body, r.fingerprint, ref.headSha, linkRef));
+            } else {
+              await deps.github.deleteReviewComment(ref, r.id);
+            }
+          } catch {
+            // Clutter, not a wrong verdict.
+          }
+        }
         log.info("reconciled inline comments with what was already on the pull request", {
           ...base,
           posted_new: plan.post.length,
           left_in_place: plan.keep.length,
           removed: plan.remove.length,
+          resolved: plan.resolve.length,
         });
       }
     } catch (err) {
@@ -1430,6 +1823,7 @@ export async function runReview(
         pr: job.pr_number,
         title: job.title ?? "",
         url: posted.htmlUrl,
+        ...(pullUrl(linkRef) ? { prUrl: pullUrl(linkRef) } : {}),
         findings: result.findings,
         costUsd: result.costUsd + verifyCost,
         model: result.model,
@@ -1481,6 +1875,17 @@ export async function runReview(
     costUsd: result.costUsd + verifyCost,
     model: result.model,
   };
+}
+
+/**
+ * The author's description with Cavix's own blocks removed, so the model reads
+ * what the author wrote and not last push's summary of it.
+ */
+export function stripCavixBlocks(body: string): string {
+  return body
+    .replace(/<!--\s*cavix:summary:start\s*-->[\s\S]*?<!--\s*cavix:summary:end\s*-->/g, "")
+    .replace(/\n-{3,}\s*$/, "")
+    .trim();
 }
 
 /**

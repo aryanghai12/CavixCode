@@ -75,6 +75,8 @@ export function makeBlastRadiusStep(opts: BlastRadiusOptions): BlastRadiusStep {
         title: `${describe(iface.kind)} is consumed by ${plural(repos.length, "other repository")}`,
         body: renderBody(ifaceId, iface.kind, group, repos),
         source: "llm",
+        agent: "cross-repo",
+        ruleId: `cross-repo/${ifaceId}`,
         // Not a model's opinion. Either the graph holds a call site or it does
         // not, so the only uncertainty is whether the extractor read the calling
         // code correctly, which is why this is high rather than certain.

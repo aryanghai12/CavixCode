@@ -93,8 +93,9 @@ test("the user is told what changed, rather than it happening silently", async (
     suggestModels: async () => ["gemini-2.5-pro"],
     saveModel: async () => true,
   })(job());
-  assert.match(github.comments[0], /switched to `gemini-2\.5-pro`/);
-  assert.match(github.comments[0], /AI & BYOK/);
+  const status = github.comments.find((c) => !c.includes("cavix:walkthrough")) ?? "";
+  assert.match(status, /switched to `gemini-2\.5-pro`/);
+  assert.match(status, /AI & BYOK/);
 });
 
 test("with no usable alternative it reports the original failure, not a silent success", async () => {

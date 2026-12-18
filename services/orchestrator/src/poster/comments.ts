@@ -56,8 +56,14 @@ export interface ReconcileCommentsResult {
    * the conversation as though something happened. Nothing happened.
    */
   keep: number[];
-  /** Comment ids to delete: their finding is resolved. */
+  /** Comment ids to delete: duplicates of a comment already kept. */
   remove: number[];
+  /**
+   * Comments whose finding this review RESOLVED. The caller marks them
+   * resolved in place (or deletes them where the host cannot edit), so the
+   * thread shows the fix landing instead of the comment silently vanishing.
+   */
+  resolve: Array<{ id: number; fingerprint: string; body: string }>;
   /** Fingerprints seen on the page that this review did not raise again. */
   stale: string[];
 }
@@ -77,7 +83,9 @@ export function reconcileInlineComments(input: ReconcileCommentsInput): Reconcil
   // or two reviews racing, can leave two comments for one finding, and both have
   // to be reachable or the duplicate is immortal.
   const onPage = new Map<string, number[]>();
+  const bodies = new Map<number, string>();
   for (const c of input.existing) {
+    bodies.set(c.id, c.body);
     const fp = fingerprintFromComment(c.body);
     if (!fp) continue; // not ours, or older than fingerprints: never touched
     const ids = onPage.get(fp);
@@ -111,6 +119,7 @@ export function reconcileInlineComments(input: ReconcileCommentsInput): Reconcil
   }
 
   const stale: string[] = [];
+  const resolve: ReconcileCommentsResult["resolve"] = [];
   for (const [fp, ids] of onPage) {
     if (raisedNow.has(fp)) continue;
     stale.push(fp);
@@ -121,8 +130,10 @@ export function reconcileInlineComments(input: ReconcileCommentsInput): Reconcil
     // a statement about the reviewer, not about the code. Deleting the comment
     // on that basis would hide an open finding from the one place a developer
     // actually reads.
-    if (resolved.has(fp)) remove.push(...ids);
+    if (resolved.has(fp)) {
+      for (const id of ids) resolve.push({ id, fingerprint: fp, body: bodies.get(id) ?? "" });
+    }
   }
 
-  return { post, keep, remove, stale };
+  return { post, keep, remove, resolve, stale };
 }

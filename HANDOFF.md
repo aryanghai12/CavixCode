@@ -190,9 +190,13 @@ Nothing in the thirteen stages. What remains is smaller:
 
 ## Things to know before you start
 
-- **The house style is enforced.** No emoji anywhere Cavix posts (there is a test
-  that fails the build). No em dashes or en dashes. Geometric marks: `◆` critical,
-  `◈` high, `◇` medium, `▪` low, `▫` info, `⬢` proven, `▲` attention.
+- **The house style is enforced.** Cavix posts in the layout reviewers know from
+  CodeRabbit, with ONE fixed set of markers owned by `poster.ts`
+  (`APPROVED_MARKERS`): `🔴 Critical`, `🟠 Major`, `🟡 Minor`, `🔵 Trivial`,
+  `⚠️ Potential issue`, `🔒 Security`, `🧹 Nitpick`, `📜 Review details` and so on.
+  A test fails the build if anything outside that set appears, and `plain()`
+  strips any emoji the model writes, so the page only ever carries Cavix's own
+  markers. No em dashes or en dashes.
 - **The Scope module never states a number it did not measure.** Rows render only
   when their stage actually ran and covered what it claims. The newest example is
   the `Diff Coverage` row and the `Not Reviewed` section, which exist so an Azure

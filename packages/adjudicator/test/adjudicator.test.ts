@@ -25,7 +25,8 @@ test("dedupe + vote: two agents on the same spot merge and gain confidence", () 
   const v = res.votesByFinding[0];
   assert.equal(v.votes, 2);
   assert.ok(v.confidence > 0.45, `agreement should boost confidence, got ${v.confidence}`);
-  assert.match(res.findings[0].body, /Corroborated by 2/);
+  assert.doesNotMatch(res.findings[0].body, /Corroborated/, "agreement raises confidence, it is not pasted into the body");
+  assert.equal(res.votesByFinding[0].votes, 2);
 });
 
 test("threshold: a lone low-confidence LLM finding is dropped", () => {
@@ -128,9 +129,14 @@ test("agreement cannot vote a phantom into existence", () => {
   const a = mk({ path: "ghost.ts", line: 9, title: "null deref", confidence: 0.6, agent: "correctness" });
   const b = mk({ path: "ghost.ts", line: 9, title: "null deref", confidence: 0.6, agent: "security" });
 
+  // Agreement adds a small capped bonus, not independent-evidence math: two
+  // reports at 0.6 used to combine to 0.84 and clear a 0.7 bar on agreement
+  // alone. Now they reach 0.65 and do not.
   const withoutCritic = adjudicate([a, b], { confidenceThreshold: 0.7 });
-  assert.equal(withoutCritic.findings.length, 1, "agreement alone clears the bar");
-  assert.ok(withoutCritic.findings[0].confidence >= 0.7);
+  assert.equal(withoutCritic.findings.length, 0, "agreement alone no longer clears the bar");
+  const lower = adjudicate([a, b], { confidenceThreshold: 0.6 });
+  assert.equal(lower.findings.length, 1);
+  assert.equal(lower.findings[0].confidence, 0.65, "best report plus one agreement bonus");
 
   const withCritic = adjudicate([a, b], {
     confidenceThreshold: 0.7,

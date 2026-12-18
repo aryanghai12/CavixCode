@@ -160,11 +160,10 @@ test("the gate runs over the changed files and blocks when the owner asked for i
   assert.equal(outcome.blocked, true);
   const review = github.lastReview()!;
   assert.equal(review.event, "REQUEST_CHANGES");
-  assert.match(review.body, /Changes requested: 1 pre-merge check failed/);
-  assert.match(review.body, /### Pre-merge Checks\n\n\*\*1 check failing\*\*/);
-  assert.match(review.body, /\| ✕ \| Disallow calls to console\.log \|/);
-  // The gate also earns a row in the Scope module at the top of the review.
-  assert.match(review.body, /\| ▲ \| \*\*Policy Gate\*\* \| 1 of 1 org rule failing \|/);
+  assert.match(review.body, /\*\*Changes requested\.\*\* 1 pre-merge check failed\./);
+  assert.match(review.body, /<summary>🛡️ Pre-merge checks: 1 check failing<\/summary>/);
+  assert.match(review.body, /\| ❌ \| Disallow calls to console\.log \|/);
+  assert.match(review.body, /A failure blocks merge/);
 });
 
 test("the same failing gate only reports when blocking is off", async () => {
@@ -204,8 +203,7 @@ test("a gate that cannot run says so on the PR instead of quietly passing", asyn
   assert.equal(outcome.preMerge?.skipped, 1);
   assert.equal(outcome.blocked, false, "never claim a failure that was not measured");
   const body = github.lastReview()!.body;
-  assert.match(body, /### Pre-merge Checks\n\n\*\*No checks ran\*\*/);
-  assert.match(body, /\| ▲ \| \*\*Policy Gate\*\* \| No rule compiled into a check, nothing was verified \|/);
+  assert.match(body, /<summary>🛡️ Pre-merge checks: No checks ran<\/summary>/);
   assert.match(body, /Cavix could not run this check/);
 });
 
@@ -279,7 +277,10 @@ test("turning the description summary off keeps it in the review comment", async
   });
   assert.equal(outcome.descriptionUpdated, false);
   assert.equal(github.pullBody, "", "the author's description is left alone");
-  assert.match(github.lastReview()!.body, /### Summary/);
+  // The summary folds into the walkthrough comment instead of vanishing.
+  const walkthrough = github.comments.find((c) => c.includes("cavix:walkthrough")) ?? "";
+  assert.match(walkthrough, /Summary by Cavix/);
+  assert.match(walkthrough, /Adds a handler\./);
 });
 
 // ---------- the review-structure toggles actually change the review ----------
@@ -295,9 +296,8 @@ test("turning inline findings off moves every explanation into the comment", asy
   assert.equal(outcome.inlineCount, 0, "no inline comments are posted");
   assert.equal(github.lastReview()!.comments.length, 0);
   const body = github.lastReview()!.body;
-  assert.match(body, /Debug logging left in/, "the finding is still listed");
-  assert.match(body, /Full detail for 1 finding/, "and its explanation is here instead");
-  assert.match(body, /inline comments are off for this workspace/);
+  assert.match(body, /Debug logging left in/, "the finding is still listed, with its detail");
+  assert.match(body, /Nitpick comments \(1\)/);
 });
 
 test("turning the walkthrough and effort off strips them from the description", async () => {
@@ -308,9 +308,10 @@ test("turning the walkthrough and effort off strips them from the description", 
     reviewConfig: async () => config({ sections: { ...ALL_SECTIONS, changedFiles: false, reviewEffort: false } }),
   });
 
-  assert.match(github.pullBody, /## ◈ Cavix Summary/, "the summary itself stays");
-  assert.doesNotMatch(github.pullBody, /### What Changed/);
-  assert.doesNotMatch(github.pullBody, /Review Scope/);
+  assert.match(github.pullBody, /## Summary by Cavix/, "the summary itself stays");
+  const walkthrough = github.comments.find((c) => c.includes("cavix:walkthrough")) ?? "";
+  assert.doesNotMatch(walkthrough, /## Changes/);
+  assert.doesNotMatch(walkthrough, /Estimated code review effort/);
 });
 
 // Switching both off leaves nothing worth saying, so don't edit the author's
@@ -325,8 +326,8 @@ test("with summary and walkthrough both off the PR description is left untouched
 
   assert.equal(outcome.descriptionUpdated, false);
   assert.equal(github.pullBody, "");
-  assert.doesNotMatch(github.lastReview()!.body, /### Summary/);
-  assert.match(github.lastReview()!.body, /### Findings/, "findings are still posted");
+  assert.doesNotMatch(github.lastReview()!.body, /Summary by Cavix/);
+  assert.match(github.lastReview()!.body, /Debug logging left in/, "findings are still posted");
 });
 
 test("turning proof off drops the sandbox transcript but keeps the verified badge", async () => {
@@ -352,7 +353,7 @@ test("turning proof off drops the sandbox transcript but keeps the verified badg
   });
 
   const inline = github.lastReview()!.comments[0].body;
-  assert.match(inline, /⬢ verified/, "the finding is still marked as proven");
+  assert.match(inline, /🔬 Verified/, "the finding is still marked as proven");
   assert.doesNotMatch(inline, /Execution proof/, "but the transcript is not shown");
 });
 

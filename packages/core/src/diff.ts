@@ -51,7 +51,7 @@ export interface DiffFile {
   similarity?: number;
 }
 
-const HUNK_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@(.*)$/;
+const HUNK_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
 const RENAME_FROM_RE = /^rename from (.+)$/;
 const RENAME_TO_RE = /^rename to (.+)$/;
 const SIMILARITY_RE = /^similarity index (\d+)%$/;
@@ -63,6 +63,12 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
   let current: DiffFile | null = null;
   let hunk: DiffHunk | null = null;
   let newLineNo = 0;
+  // Lines still owed to the current hunk, per side. While either is positive a
+  // line is hunk CONTENT, whatever it starts with: a removed SQL comment
+  // ("-- note") arrives as "--- note" and an added "++i" as "+++i", and reading
+  // those as file headers silently shifted every line number after them.
+  let oldRemaining = 0;
+  let newRemaining = 0;
   /**
    * The `--- a/...` side of the file currently being parsed.
    *
@@ -78,6 +84,32 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
   };
 
   for (const raw of lines) {
+    if (hunk && current && (oldRemaining > 0 || newRemaining > 0)) {
+      if (raw.startsWith("+")) {
+        hunk.lines.push({ kind: "add", content: raw.slice(1), newLineNo });
+        newLineNo++;
+        newRemaining--;
+        continue;
+      }
+      if (raw.startsWith("-")) {
+        hunk.lines.push({ kind: "del", content: raw.slice(1) });
+        oldRemaining--;
+        continue;
+      }
+      if (raw.startsWith(" ") || raw === "") {
+        // An empty line inside a hunk is a context line whose leading space
+        // was stripped by whatever carried the diff (some hosts trim it).
+        hunk.lines.push({ kind: "context", content: raw.slice(1), newLineNo });
+        newLineNo++;
+        oldRemaining--;
+        newRemaining--;
+        continue;
+      }
+      if (raw.startsWith("\\")) continue; // "\ No newline at end of file"
+      // Anything else ends the hunk early (a malformed count); fall through.
+      oldRemaining = 0;
+      newRemaining = 0;
+    }
     if (raw.startsWith("diff --git")) {
       flushFile();
       current = { path: "", deleted: false, hunks: [] };
@@ -129,11 +161,13 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
     }
     const m = HUNK_RE.exec(raw);
     if (m && current) {
-      newLineNo = parseInt(m[1], 10);
+      newLineNo = parseInt(m[2], 10);
+      oldRemaining = m[1] !== undefined ? parseInt(m[1], 10) : 1;
+      newRemaining = m[3] !== undefined ? parseInt(m[3], 10) : 1;
       hunk = {
         newStart: newLineNo,
-        newLines: m[2] ? parseInt(m[2], 10) : 1,
-        header: m[3] ?? "",
+        newLines: m[3] !== undefined ? parseInt(m[3], 10) : 1,
+        header: m[4] ?? "",
         lines: [],
       };
       current.hunks.push(hunk);
@@ -210,4 +244,92 @@ export function commentableLines(files: DiffFile[]): Map<string, Set<number>> {
     out.set(f.path, set);
   }
   return out;
+}
+
+/**
+ * The diff as a MODEL should read it: one block per file, every line carrying
+ * its new-file line number.
+ *
+ * A raw unified diff makes the model do arithmetic it is bad at. To cite line
+ * 212 it has to find the hunk header, read "+198", and count added and context
+ * lines down to the one it means, skipping deletions. Models get that wrong
+ * often enough that findings land two or three lines off the code they are
+ * about, and a comment on the wrong line reads as a false positive even when
+ * the finding is right. Printing the number next to every line removes the
+ * arithmetic entirely: the model copies a number it can see.
+ *
+ *   ## File: src/auth.ts (modified)
+ *   @@ -40,6 +40,9 @@ export function login
+ *     40   | const user = await find(id);
+ *     41 + | if (!user) return null;
+ *        - | return user.name;
+ *
+ * Deleted lines carry no number because they do not exist in the new file and
+ * nothing may be anchored to them. `maxChars` bounds the output; files past the
+ * budget are named rather than silently dropped.
+ */
+export function renderDiffForModel(diff: string, maxChars = 120_000): string {
+  const files = parseUnifiedDiff(diff);
+  const out: string[] = [];
+  let used = 0;
+  const omitted: string[] = [];
+  for (const f of files) {
+    const status = f.deleted
+      ? "deleted"
+      : f.renamedFrom
+        ? `renamed from ${f.renamedFrom}`
+        : f.hunks.length > 0 && f.hunks.every((h) => h.lines.every((l) => l.kind === "add"))
+          ? "added"
+          : "modified";
+    const block: string[] = [`## File: ${f.path} (${status})`];
+    if (f.deleted) {
+      block.push("(file deleted; nothing to anchor to)");
+    } else {
+      let width = 1;
+      for (const h of f.hunks) width = Math.max(width, String(h.newStart + h.newLines).length);
+      for (const h of f.hunks) {
+        block.push(`@@ +${h.newStart},${h.newLines} @@${h.header}`);
+        for (const l of h.lines) {
+          const num = l.newLineNo !== undefined ? String(l.newLineNo).padStart(width) : " ".repeat(width);
+          const mark = l.kind === "add" ? "+" : l.kind === "del" ? "-" : " ";
+          block.push(`${num} ${mark} | ${l.content}`);
+        }
+      }
+    }
+    const text = block.join("\n");
+    if (used + text.length > maxChars && out.length > 0) {
+      omitted.push(f.path);
+      continue;
+    }
+    out.push(text);
+    used += text.length;
+  }
+  if (omitted.length > 0) {
+    out.push(`(${omitted.length} more changed file(s) omitted for length: ${omitted.slice(0, 20).join(", ")})`);
+  }
+  return out.join("\n\n");
+}
+
+/**
+ * Number every line of a file the way `renderDiffForModel` numbers the diff,
+ * so a model reading a full file for context cites the same coordinates.
+ * `window` narrows to the lines around a centre line when given.
+ */
+export function numberLines(content: string, window?: { center: number; radius: number }): string {
+  const lines = content.split("\n");
+  let start = 1;
+  let end = lines.length;
+  if (window) {
+    start = Math.max(1, window.center - window.radius);
+    end = Math.min(lines.length, window.center + window.radius);
+  }
+  const width = String(end).length;
+  const out: string[] = [];
+  for (let i = start; i <= end; i++) out.push(`${String(i).padStart(width)} | ${lines[i - 1]}`);
+  return out.join("\n");
+}
+
+/** Added-line numbers per path, for scoping tool findings to what the PR wrote. */
+export function addedLines(diff: string): Map<string, Set<number>> {
+  return commentableLines(parseUnifiedDiff(diff));
 }

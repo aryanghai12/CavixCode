@@ -96,7 +96,12 @@ function config(over: Partial<OrgReviewConfig> = {}): OrgReviewConfig {
   };
 }
 
-function autoJob(): ReviewJob {
+/** The primary review prompt, as opposed to the grounding judge that follows it. */
+function reviews(calls: Array<{ system: string }>) {
+  return calls.filter((c) => c.system.includes("precise code reviewer"));
+}
+
+function autoJob(head = "headsha"): ReviewJob {
   return {
     schema_version: "1",
     idempotency_key: "idem-1",
@@ -106,7 +111,7 @@ function autoJob(): ReviewJob {
     repo_id: 1,
     pr_number: 42,
     action: "opened",
-    head_sha: "headsha",
+    head_sha: head,
     base_sha: "basesha",
     installation_id: 9,
     priority: 100,
@@ -183,10 +188,10 @@ test("an explicit review overrides a pause, and clears it", async () => {
 
   await handler(deps)(commandJob("review"));
   assert.equal(github.submissions.length, 1, "asking for a review by name always wins");
-  assert.equal(calls.length, 1);
+  assert.equal(reviews(calls).length, 1);
 
   // And the pause is gone, so pushes resume on their own.
-  await handler(deps)(autoJob());
+  await handler(deps)(autoJob("nextpush"));
   assert.equal(github.submissions.length, 2);
 });
 
@@ -260,7 +265,7 @@ test("summary rewrites the description and posts no review", async () => {
 
   assert.equal(calls.length, 1, "a summary needs the model to read the diff");
   assert.equal(github.submissions.length, 0, "but nothing is posted as a review");
-  assert.match(github.pullBody, /## ◈ Cavix Summary/);
+  assert.match(github.pullBody, /## Summary by Cavix/);
   assert.match(github.pullBody, /Adds a DB lookup on login\./);
   assert.equal(github.lastCheckRun()!.title, "Summary refreshed");
 });
@@ -285,10 +290,39 @@ test("an ordinary push does NOT wipe the previous review", async () => {
   // review's comments on every push would erase a thread someone was replying to.
   const { github, reviewer } = wire();
   const deps = { github, reviewer };
-  await handler(deps)(autoJob());
-  await handler(deps)(autoJob());
+  await handler(deps)(autoJob("push1"));
+  await handler(deps)(autoJob("push2"));
   assert.equal(github.submissions.length, 2);
   assert.equal(github.deletedComments.length, 0);
+});
+
+test("the same commit is never reviewed twice on Cavix's own initiative", async () => {
+  // A redelivered webhook, a reopened pull request, or a queue replayed after
+  // the service woke from sleep all arrive as a second job for a commit that
+  // already has a Cavix review. It used to be reviewed again, every time.
+  const { github, reviewer, calls } = wire();
+  const deps = { github, reviewer };
+  await handler(deps)(autoJob("samesha"));
+  const after = calls.length;
+  await handler(deps)(autoJob("samesha"));
+  assert.equal(github.submissions.length, 1, "one review per commit");
+  assert.equal(calls.length, after, "and no model call for the duplicate");
+});
+
+test("a merged or closed pull request is not reviewed", async () => {
+  const { github, reviewer, calls } = wire();
+  github.pullState = "closed";
+  await handler({ github, reviewer })(autoJob("late"));
+  assert.equal(github.submissions.length, 0);
+  assert.equal(calls.length, 0, "a backlog drained after the PR merged costs nothing");
+  assert.equal(github.checkRuns.length, 0, "and leaves no check row behind");
+});
+
+test("a job for a commit that is no longer the head is skipped", async () => {
+  const { github, reviewer, calls } = wire({ github: { headSha: "newer" } });
+  await handler({ github, reviewer })(autoJob("older"));
+  assert.equal(github.submissions.length, 0);
+  assert.equal(calls.length, 0);
 });
 
 // ── the four dashboard settings that used to do nothing ──────────────────────
@@ -301,8 +335,9 @@ test("path filters keep an excluded file out of the model's input entirely", asy
     reviewConfig: async () => config({ pathFilters: { include: [], exclude: ["vendor/**"] } }),
   });
 
-  assert.equal(calls.length, 1);
+  assert.equal(reviews(calls).length, 1);
   assert.match(calls[0].user, /src\/auth\.js/, "the reviewable file is still sent");
+  for (const c of calls) assert.doesNotMatch(c.user, /vendor\/lib\.min\.js/, "no pass sees the excluded file");
   assert.doesNotMatch(
     calls[0].user,
     /vendor\/lib\.min\.js/,

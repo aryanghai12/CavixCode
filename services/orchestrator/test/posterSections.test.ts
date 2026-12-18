@@ -4,9 +4,9 @@ import type { Finding, ReviewResult } from "@cavix/core";
 import type { LedgerEntry } from "@cavix/review-session";
 import { buildReviewSubmission, fingerprintFromComment, inlineFingerprint } from "@cavix/orchestrator";
 
-// The four sections this file covers all answer questions the old comment could
-// not: what changed since I last looked, what can this reach, is it safe to
-// ship, and what should I think about later.
+// The sections a re-review and a deep review add to the review body: what is
+// still open, what this push resolved, what the change can reach, and why a
+// merge is being held.
 
 const DIFF = `diff --git a/src/api/refund.ts b/src/api/refund.ts
 --- a/src/api/refund.ts
@@ -65,271 +65,92 @@ function resultWith(...findings: Finding[]): ReviewResult {
 
 const DELTA = { fromSha: "a3f8c2199", toSha: "7b2e904aa", commits: 2, filesReread: 4, unchangedFiles: 6 };
 
-// ---------- Since your last push ----------
+// ---------- re-review: still open, resolved, the range reviewed ----------
 
-test("the delta section reports what this push changed about the review", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, {
+test("findings still open from earlier reviews are listed with where and when", () => {
+  const built = buildReviewSubmission(resultWith(), DIFF, { ref: REF, carried: [entry()] });
+  const body = built.submission.body;
+  assert.match(body, /1 finding from earlier reviews is still open/);
+  assert.match(body, /<summary>🔁 Still open from earlier reviews \(1\)<\/summary>/);
+  assert.match(body, /\| 🟠 Major \| Refund is not idempotent under retry <sub>raised 2 times<\/sub> \| \[`src\/api\/ledger\.ts:210`\]/);
+  assert.match(body, /\| \[`old1111`\]\S+ \|/);
+  assert.doesNotMatch(body, /No actionable comments were generated/, "a PR with open findings is never called clean");
+});
+
+test("a pipe in a carried title cannot break the table", () => {
+  const body = buildReviewSubmission(resultWith(), DIFF, { ref: REF, carried: [entry({ title: "a | b" })] }).submission.body;
+  assert.match(body, /a \\\| b/);
+});
+
+test("what this push resolved is shown, struck through", () => {
+  const body = buildReviewSubmission(resultWith(), DIFF, {
     ref: REF,
+    resolved: [entry({ state: "resolved", resolution: "fixed" })],
     delta: DELTA,
-    resolved: [entry({ state: "resolved", resolution: "fixed", title: "Unchecked array index" })],
-    carried: [entry()],
-  });
-  const b = submission.body;
-  assert.match(b, /### ◈ Since your last push/);
-  assert.match(b, /a3f8c21/);
-  assert.match(b, /7b2e904/);
-  assert.match(b, /2 commits/);
-  assert.match(b, /4 files re-read/);
-  assert.match(b, /1 finding cleared/);
-  assert.match(b, /Unchecked array index/);
-  assert.match(b, /1 finding raised/);
-  assert.match(b, /1 finding still open/);
-  // The row that earns trust in incremental review: it says what was NOT read.
-  assert.match(b, /6 files unchanged since the last review/);
+  }).submission.body;
+  assert.match(body, /<summary>✅ Resolved since the last review \(1\)<\/summary>/);
+  assert.match(body, /~~Refund is not idempotent under retry~~ in `src\/api\/ledger\.ts` \(fixed\)/);
 });
 
-test("a first review has no delta section, because there is no since", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF });
-  assert.doesNotMatch(submission.body, /Since your last push/);
+test("the review details name the commit range a re-review covered", () => {
+  const body = buildReviewSubmission(resultWith(), DIFF, { ref: REF, delta: DELTA }).submission.body;
+  assert.match(body, /Reviewing files that changed between \[`a3f8c21`\]\S+ and \[`7b2e904`\]\S+ \(4 files changed in this push\)\./);
+  assert.match(body, /\*\*Review type:\*\* Incremental/);
 });
 
-test("a rewritten history says so, where the person who pushed will read it", () => {
-  // Somebody pushed a fix and is about to notice nothing cleared. Without this
-  // they conclude the tool stopped working.
-  const { submission } = buildReviewSubmission(resultWith(), DIFF, {
+test("a rewritten history says why nothing was resolved", () => {
+  const body = buildReviewSubmission(resultWith(), DIFF, { ref: REF, historyRewritten: true }).submission.body;
+  assert.match(body, /rebased or force-pushed/);
+});
+
+// ---------- impact ----------
+
+test("impact lists the callers and the routes the graph measured, and how it resolved them", () => {
+  const body = buildReviewSubmission(resultWith(finding()), DIFF, {
     ref: REF,
-    delta: DELTA,
-    carried: [entry()],
-    historyRewritten: true,
-  });
-  assert.match(submission.body, /History was rewritten/);
-  assert.match(submission.body, /no longer exists/);
+    impact: { callSites: [{ path: "src/api/webhook.ts" }], resolution: "heuristic" },
+    reachableFrom: [
+      { method: "POST", route: "/refunds", guarded: false },
+      { method: "GET", route: "/refunds/:id", guarded: true },
+    ],
+  }).submission.body;
+  assert.match(body, /<summary>🧭 Impact of this change<\/summary>/);
+  assert.match(body, /- `POST \/refunds` \(no auth check seen on the route declaration\)/);
+  assert.match(body, /- `GET \/refunds\/:id`\n/, "a guarded route makes no claim about authentication");
+  assert.match(body, /\[`src\/api\/webhook\.ts`\]/);
+  assert.match(body, /Resolved by name matching in the call graph; treat as a guide, not proof\./);
 });
 
-test("the delta section is omitted when there is nothing to report in it", () => {
-  const { submission } = buildReviewSubmission(resultWith(), DIFF, {
-    ref: REF,
-    delta: { fromSha: "aaa", toSha: "bbb", filesReread: 1, unchangedFiles: 0 },
-  });
-  assert.doesNotMatch(submission.body, /Since your last push/);
-});
-
-// ---------- Impact Scope ----------
-
-test("impact scope states reach, and always discloses how it was resolved", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, {
-    ref: REF,
-    impact: {
-      symbol: "refund",
-      path: "src/api/refund.ts",
-      signatureChanged: true,
-      callSites: [{ path: "src/handlers/refund.ts", line: 22 }, { path: "src/jobs/nightly.ts", line: 88 }],
-      consumers: ["acme/billing-worker"],
-      tests: { selected: 12, passed: 11, failed: 1 },
-      resolution: "exact",
-      depth: 3,
-    },
-  });
-  const b = submission.body;
-  assert.match(b, /### ◈ Impact Scope/);
-  assert.match(b, /`refund`/);
-  assert.match(b, /changed signature/);
-  assert.match(b, /2 call sites/);
-  assert.match(b, /1 consumer/);
-  assert.match(b, /12 tests/);
-  assert.match(b, /1 failed/);
-  // Mandatory: a reach claim that hides its method is the same fabricated
-  // statistic the Scope module refuses to print.
-  assert.match(b, /dynamic dispatch is not represented/);
-  assert.match(b, /at depth 3/);
-});
-
-test("a heuristic trace says it is heuristic", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, {
-    ref: REF,
-    impact: { callSites: [{ path: "a.ts" }], resolution: "heuristic" },
-  });
-  assert.match(submission.body, /resolved by name match, not by type resolution/);
-});
-
-test("impact scope never prints a zero, because a zero is a claim", () => {
-  // "0 call sites" reads as "nothing calls this". That is a strong statement and
-  // exactly the wrong one to make when the truth is that the indexer never ran.
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, {
-    ref: REF,
-    impact: { symbol: "refund", callSites: [], consumers: [] },
-  });
-  assert.doesNotMatch(submission.body, /Impact Scope/);
-});
-
-test("no impact input means no impact section", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF });
-  assert.doesNotMatch(submission.body, /Impact Scope/);
-});
-
-// ---------- Security Risks ----------
-
-test("security findings get their own section, and it names the evidence", () => {
-  const verified = finding({
-    verification: {
-      status: "VERIFIED",
-      exploit: true,
-      reproduced: true,
-      reason: "the injection executed",
-      steps: [{ step: "repro", cmd: "node poc.js", code: 1 }],
-    },
-  });
-  const { submission } = buildReviewSubmission(resultWith(verified), DIFF, { ref: REF });
-  const b = submission.body;
-  assert.match(b, /### ▲ Security Risks/);
-  assert.match(b, /1 exposure, highest high/);
-  assert.match(b, /reproduced by execution/);
-  assert.match(b, /⬢ verified/);
-});
-
-test("a scanner finding names its rule id as the evidence", () => {
-  const f = finding({ source: "sast", ruleId: "sql-injection", severity: "critical" });
-  const { submission } = buildReviewSubmission(resultWith(f), DIFF, { ref: REF });
-  assert.match(submission.body, /`sql-injection`/);
-  assert.match(submission.body, /sast/);
-});
-
-test("an unproven security finding says so rather than implying proof", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF });
-  assert.match(submission.body, /reasoned, not executed/);
-});
-
-test("a review with no security findings has no security section", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding({ category: "style" })), DIFF, { ref: REF });
-  assert.doesNotMatch(submission.body, /Security Risks/);
-});
-
-test("security findings still appear in their file section: restated, not relocated", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF });
-  assert.match(submission.body, /#### .*refund\.ts/);
-});
-
-// ---------- Architectural Feedback ----------
-
-test("architecture notes render last, capped, and never as blocking", () => {
-  const notes = [1, 2, 3, 4, 5].map((n) =>
-    finding({
-      category: "architecture",
-      severity: "info",
-      title: `Structural note ${n}`,
-      body: `Consequence ${n}.`,
-      line: 37,
-    }),
-  );
-  const { submission } = buildReviewSubmission(resultWith(...notes), DIFF, { ref: REF });
-  const b = submission.body;
-  assert.match(b, /### ◇ Architectural Feedback/);
-  assert.match(b, /Nothing here blocks the merge/);
-  // Capped inside its own section. A review with nine architectural opinions is
-  // a review nobody finishes. They still appear in the findings list above,
-  // because this section restates rather than relocates.
-  const section = b.slice(b.indexOf("### ◇ Architectural Feedback"));
-  assert.match(section, /Structural note 1/);
-  assert.match(section, /and 2 more structural notes/);
-  assert.doesNotMatch(section, /Structural note 4/);
-  // Design opinions above defects train people to skim past the defects.
-  assert.ok(b.indexOf("Architectural Feedback") > b.indexOf("### Findings"));
-});
-
-test("a deterministic finding is not mistaken for an architecture opinion", () => {
-  const f = finding({ category: "architecture", source: "linter", ruleId: "layering" });
-  const { submission } = buildReviewSubmission(resultWith(f), DIFF, { ref: REF });
-  assert.doesNotMatch(submission.body, /Architectural Feedback/);
-});
-
-// ---------- inline comment identity ----------
-
-test("every inline comment carries the fingerprint of the finding it is for", () => {
-  const f = finding();
-  const { submission } = buildReviewSubmission(resultWith(f), DIFF, { ref: REF });
-  const c = submission.comments[0];
-  assert.equal(fingerprintFromComment(c.body), fingerprintFromComment(inlineFingerprint(f)));
-  assert.ok(fingerprintFromComment(c.body), "a fingerprint is present");
-});
-
-test("a comment Cavix did not write has no fingerprint, so a later run leaves it alone", () => {
-  assert.equal(fingerprintFromComment("Looks good to me!"), null);
-  assert.equal(fingerprintFromComment("<!-- cavix:inline -->\nold-style comment"), null);
-});
-
-// ---------- the run footer ----------
-
-test("the footer states the tier mix, so cost is legible without token counts", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, {
-    ref: REF,
-    delta: DELTA,
-    routeMix: { T3: 2, T2: 6, T1: 31 },
-  });
-  const b = submission.body;
-  assert.match(b, /routed T1 \(31\), T2 \(6\), T3 \(2\)/);
-  assert.match(b, /a3f8c21 to 7b2e904/);
-});
-
-test("no route information means no routing clause invented for the footer", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF });
-  assert.doesNotMatch(submission.body, /routed /);
-});
-
-// ---------- house style holds for the new sections ----------
-
-test("the new sections carry no emoji and no em dashes", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding(), finding({ category: "architecture", severity: "info", title: "Boundary", body: "Consequence." })), DIFF, {
-    ref: REF,
-    delta: DELTA,
-    carried: [entry()],
-    historyRewritten: true,
-    impact: { symbol: "refund", callSites: [{ path: "a.ts" }], consumers: ["acme/b"], resolution: "exact" },
-    routeMix: { T2: 1 },
-  });
-  const b = submission.body;
-  assert.doesNotMatch(b, /\p{Emoji_Presentation}|️/u);
-  assert.doesNotMatch(b, /[—–]/);
-});
-
-// ---------- Reachability ----------
-
-test("the reachability line names the routes, and only when they were measured", () => {
-  // The difference between a scanner and a reviewer. "String-built query" is a
-  // fact about a line; "an unauthenticated POST reaches it" is a fact about the
-  // system, and only the second is worth interrupting somebody for.
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, {
-    ref: REF,
-    reachableFrom: [{ method: "POST", route: "/api/refunds/:id", guarded: false }],
-  });
-  const b = submission.body;
-  assert.match(b, /\*\*Reachability\.\*\*/);
-  assert.match(b, /POST \/api\/refunds\/:id/);
-  assert.match(b, /No authentication is visible/);
-  // Stated only in the direction the evidence supports: a line parser cannot
-  // see middleware applied elsewhere.
-  assert.match(b, /Middleware applied elsewhere would not be visible/);
-});
-
-test("a guarded route makes no claim about missing authentication", () => {
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, {
-    ref: REF,
-    reachableFrom: [{ method: "POST", route: "/admin/keys", guarded: true }],
-  });
-  assert.match(submission.body, /Reachability/);
-  assert.doesNotMatch(submission.body, /No authentication is visible/);
-});
-
-test("no measured route means no reachability line, not a hedge", () => {
-  // "Potentially reachable" reads as a finding and is not one. On a security
-  // section that is the worst way to be wrong.
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF });
-  assert.match(submission.body, /Security Risks/);
-  assert.doesNotMatch(submission.body, /Reachability/);
-  assert.doesNotMatch(submission.body, /potentially reachable/i);
+test("no measured reach means no impact section, not a hedge", () => {
+  const body = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF }).submission.body;
+  assert.doesNotMatch(body, /Impact of this change/);
 });
 
 test("reachability is capped rather than becoming a wall of routes", () => {
-  const many = [1, 2, 3, 4, 5, 6].map((n) => ({ method: "GET", route: `/r${n}`, guarded: false }));
-  const { submission } = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF, reachableFrom: many });
-  assert.match(submission.body, /and 2 more/);
+  const routes = Array.from({ length: 9 }, (_, i) => ({ method: "GET", route: `/r${i}`, guarded: true }));
+  const body = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF, reachableFrom: routes }).submission.body;
+  assert.match(body, /`GET \/r5`/);
+  assert.doesNotMatch(body, /`GET \/r6`/);
+});
+
+// ---------- why a merge is held ----------
+
+test("a block names where it came from: this review, earlier ones, or both", () => {
+  const fresh = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF, requestChanges: true, blockingFindings: 1 });
+  assert.equal(fresh.submission.event, "REQUEST_CHANGES");
+  assert.match(fresh.submission.body, /> \[!CAUTION\]\n> \*\*Changes requested\.\*\* 1 finding in this review meets/);
+
+  const carried = buildReviewSubmission(resultWith(), DIFF, {
+    ref: REF,
+    requestChanges: true,
+    blockingFindings: 0,
+    carried: [entry()],
+  });
+  assert.match(carried.submission.body, /1 finding from earlier reviews is still open at this workspace's blocking severity/);
+});
+
+test("the inline fingerprint round-trips, and a human's comment is never claimed", () => {
+  const f = finding();
+  assert.equal(fingerprintFromComment(`text\n${inlineFingerprint(f)}`), inlineFingerprint(f).match(/fp=([0-9a-f]+)/)![1]);
+  assert.equal(fingerprintFromComment("LGTM, but see line 12"), null);
 });

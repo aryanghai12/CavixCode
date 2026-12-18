@@ -84,12 +84,23 @@ export class Verifier {
       return inconclusive(exploit, "no recognized build/test setup", logs, 0);
     }
 
+    // Write the test BEFORE paying for a sandbox. A generator that has no
+    // repro for this finding (or returns garbage) used to cost a full
+    // provision, a copy of every file and a teardown, to learn nothing.
+    let generated;
+    let costUsd = 0;
+    try {
+      const out = await this.testGen.generate(finding, ctx, setup);
+      generated = out.generated;
+      costUsd = out.costUsd;
+    } catch (err) {
+      return inconclusive(exploit, `could not write a reproduction: ${(err as Error).message}`, logs, 0);
+    }
+    if (!generated || !generated.testCode.trim()) return inconclusive(exploit, "no test generated", logs, costUsd);
+
     const sbx = await this.sandbox.provision(this.spec);
     try {
       for (const f of ctx.files) await sbx.writeFile(f.path, f.content);
-
-      const { generated, costUsd } = await this.testGen.generate(finding, ctx, setup);
-      if (!generated.testCode.trim()) return inconclusive(exploit, "no test generated", logs, costUsd);
       await sbx.writeFile(generated.testPath, generated.testCode);
 
       if (setup.install) {
@@ -136,7 +147,7 @@ export class Verifier {
         : "bug reproduced by a failing test in the sandbox" + (fixWorks ? "; suggested fix resolves it" : "");
       return { status: "VERIFIED", reproduced: true, fixWorks, suitePasses, exploit, logs, reason, costUsd, testPath: generated.testPath, testCode: generated.testCode, appliedFix: generated.fix ? [generated.fix] : undefined };
     } catch (err) {
-      return inconclusive(exploit, `sandbox error: ${(err as Error).message}`, logs, 0);
+      return inconclusive(exploit, `sandbox error: ${(err as Error).message}`, logs, costUsd);
     } finally {
       await sbx.destroy(); // ephemeral, no residual code
       // ...and then prove it. The hook comes from the per-review CONTEXT, never

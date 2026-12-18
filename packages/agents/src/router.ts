@@ -23,10 +23,24 @@ export class ConfigModelRouter implements ModelRouter {
   }
 }
 
-// Sensible defaults aligned with the baseline (Opus reason / Sonnet build).
+/**
+ * The default tier map: EMPTY, which means "the workspace's own model".
+ *
+ * This used to name two Claude models outright. Every agent call therefore went
+ * out asking for `claude-opus-5` through whatever provider the WORKSPACE had
+ * configured, so a workspace on Gemini or OpenAI sent a Claude model id to
+ * Google or OpenAI, got a 404 seven times, and the ensemble (which treats a
+ * failed agent as an abstention) reported a clean review. The deep path, which
+ * is on by default, never produced a single model finding for those workspaces.
+ *
+ * An empty string reaches the gateway as "no override", so the agent runs on the
+ * model the workspace chose in the dashboard. A deployment that genuinely wants
+ * tiering sets CAVIX_MODEL_CHEAP / CAVIX_MODEL_FRONTIER, and then owns the
+ * promise that those ids exist on every provider its workspaces use.
+ */
 export const DEFAULT_TIER_CONFIG: ModelTierConfig = {
-  cheap: "claude-sonnet-5",
-  frontier: "claude-opus-5",
+  cheap: (typeof process !== "undefined" ? process.env.CAVIX_MODEL_CHEAP : undefined) ?? "",
+  frontier: (typeof process !== "undefined" ? process.env.CAVIX_MODEL_FRONTIER : undefined) ?? "",
 };
 
 /**

@@ -195,9 +195,10 @@ test("the warning reaches the pull request, and the Scope module", async () => {
 
   await runReview(job(), { github, reviewer, regression: makeRegressionStep({ store }) });
 
-  const body = github.lastReview()!.body;
+  const r = github.lastReview()!;
+  const body = [r.body, ...r.comments.map((c) => c.body)].join("\n");
   assert.match(body, /CI pipeline "ci" is 100% slower/);
-  assert.match(body, /\| \*\*CI Telemetry\*\* \| 22 completed pipeline runs analysed for regression \|/);
+  assert.match(r.body, /22 CI runs for build-time trends/);
 });
 
 test("a failing telemetry read costs the section, never the review", async () => {
@@ -211,7 +212,7 @@ test("a failing telemetry read costs the section, never the review", async () =>
   });
   assert.equal(github.submissions.length, 1);
   assert.equal(outcome.findingCount, 0);
-  assert.doesNotMatch(github.lastReview()!.body, /CI Telemetry/);
+  assert.doesNotMatch(github.lastReview()!.body, /CI run/);
 });
 
 // ── ingestion ────────────────────────────────────────────────────────────────

@@ -114,7 +114,9 @@ export class Gateway {
       );
     }
 
-    const model = input.model ?? orgCfg.model;
+    // An empty override means "no override": the ensemble's default tier map is
+    // empty precisely so agents run on the workspace's own model.
+    const model = input.model && input.model.trim() !== "" ? input.model : orgCfg.model;
     const req: LLMRequest = {
       model,
       system: input.system,

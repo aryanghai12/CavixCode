@@ -172,9 +172,9 @@ test("the cross-repo finding reaches the pull request, and the Scope module", as
   });
 
   assert.equal(outcome.findingCount, 1);
-  const body = github.lastReview()!.body;
+  const r = github.lastReview()!;
+  const body = [r.body, ...r.comments.map((c) => c.body)].join("\n");
   assert.match(body, /consumed by 1 other repository/);
-  assert.match(body, /\| \*\*Blast Radius\*\* \| 1 downstream call site checked in other repositories \|/);
 });
 
 test("a failing cross-repo trace costs the section, never the review", async () => {

@@ -89,15 +89,16 @@ func TestRedisStreamProducer_XADDWireFormat(t *testing.T) {
 		t.Fatal("fake redis never received the command")
 	}
 
-	// Expect: XADD cavix:reviewjobs * job <json>
-	if len(f.gotArgs) != 5 {
-		t.Fatalf("got %d args, want 5: %v", len(f.gotArgs), f.gotArgs)
+	// Expect: XADD cavix:reviewjobs MAXLEN ~ 10000 * job <json>
+	if len(f.gotArgs) != 8 {
+		t.Fatalf("got %d args, want 8: %v", len(f.gotArgs), f.gotArgs)
 	}
-	if f.gotArgs[0] != "XADD" || f.gotArgs[1] != "cavix:reviewjobs" || f.gotArgs[2] != "*" || f.gotArgs[3] != "job" {
-		t.Fatalf("command framing wrong: %v", f.gotArgs[:4])
+	if f.gotArgs[0] != "XADD" || f.gotArgs[1] != "cavix:reviewjobs" || f.gotArgs[2] != "MAXLEN" || f.gotArgs[3] != "~" ||
+		f.gotArgs[4] != "10000" || f.gotArgs[5] != "*" || f.gotArgs[6] != "job" {
+		t.Fatalf("command framing wrong: %v", f.gotArgs[:7])
 	}
-	if !strings.Contains(f.gotArgs[4], `"repo":"acme/widget"`) || !strings.Contains(f.gotArgs[4], `"idempotency_key":"key-1"`) {
-		t.Fatalf("job payload not the canonical JSON: %s", f.gotArgs[4])
+	if !strings.Contains(f.gotArgs[7], `"repo":"acme/widget"`) || !strings.Contains(f.gotArgs[7], `"idempotency_key":"key-1"`) {
+		t.Fatalf("job payload not the canonical JSON: %s", f.gotArgs[7])
 	}
 }
 

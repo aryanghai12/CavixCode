@@ -62,8 +62,14 @@ func (p *RedisStreamProducer) Enqueue(ctx context.Context, job canonical.ReviewJ
 		return "", err
 	}
 
-	// XADD <stream> * job <payload>  ("*" = let Redis assign the entry ID)
-	reply, err := p.client.Do("XADD", p.stream, "*", "job", string(payload))
+	// XADD <stream> MAXLEN ~ <cap> * job <payload>  ("*" = let Redis assign the ID)
+	//
+	// Capped. Acked entries are never deleted by a consumer group, so an
+	// uncapped stream grows for as long as the deployment lives, and a consumer
+	// group recreated at "0" (a renamed group, a Redis that lost its group
+	// metadata) would replay every review job ever received. "~" lets Redis trim
+	// in whole macro-nodes, which keeps XADD O(1).
+	reply, err := p.client.Do("XADD", p.stream, "MAXLEN", "~", streamMaxLen, "*", "job", string(payload))
 	if err != nil {
 		return "", fmt.Errorf("xadd to %s: %w", p.stream, err)
 	}
@@ -73,6 +79,10 @@ func (p *RedisStreamProducer) Enqueue(ctx context.Context, job canonical.ReviewJ
 	}
 	return id, nil
 }
+
+// streamMaxLen bounds the stream. Far above any realistic backlog: at 10k the
+// orchestrator would have to be down for days of steady traffic to lose a job.
+const streamMaxLen = "10000"
 
 // Close closes the underlying connection.
 func (p *RedisStreamProducer) Close() error {

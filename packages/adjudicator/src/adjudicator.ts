@@ -149,21 +149,44 @@ function clusterFindings(findings: Finding[], tol: number): Finding[][] {
   return clusters;
 }
 
+/**
+ * Are these two reports about the same defect?
+ *
+ * Sharing a category and a neighbourhood is not enough: an off-by-one and a
+ * null dereference on the same line are both "correctness" and are two bugs.
+ * Merging them deleted one. So:
+ *   - one reviewer's two findings are never merged (it reported two things);
+ *   - a shared rule id is the same finding;
+ *   - otherwise the titles, or the bodies, have to actually overlap.
+ */
 function topicallySimilar(a: Finding, b: Finding): boolean {
-  if (a.category === b.category) return true;
-  return jaccard(tokens(a.title), tokens(b.title)) >= 0.34;
+  const who = (f: Finding) => f.agent ?? f.source;
+  if (who(a) === who(b) && a.source === "llm" && b.source === "llm") return false;
+  if (a.ruleId && b.ruleId) return a.ruleId === b.ruleId;
+  const titles = jaccard(tokens(a.title), tokens(b.title));
+  if (titles >= 0.34) return true;
+  if (a.category === b.category && titles >= 0.15) return true;
+  return a.category === b.category && jaccard(tokens(a.body), tokens(b.body)) >= 0.3;
 }
 
 // Merge a cluster into one finding: max severity, agreement-boosted confidence,
 // union of evidence, deterministic representative preferred.
-function mergeCluster(cluster: Finding[], votes: number): Finding {
+function mergeCluster(cluster: Finding[], _votes: number): Finding {
   const rep = [...cluster].sort((a, b) => rank(b) - rank(a))[0];
   const severity = cluster.reduce<Severity>((s, f) => (SEVERITY_RANK[f.severity] > SEVERITY_RANK[s] ? f.severity : s), "info");
 
   // Probabilistic OR of agent confidences — independent agreement raises it.
+  // Agreement is weak evidence, not independent evidence. The reviewers are
+  // usually one model family reading one prompt, and they agree on the same
+  // hallucination as readily as on the same bug. Noisy-OR treated each vote as
+  // independent, so eight passes at 0.35 became 0.97 and a nit nobody believed
+  // was posted as near-certain. Instead: the strongest single report, plus a
+  // small capped bonus per additional reviewer.
   const llm = cluster.filter((f) => f.source === "llm");
-  const combined = llm.length > 0 ? 1 - llm.reduce((p, f) => p * (1 - f.confidence), 1) : rep.confidence;
-  const confidence = Math.min(0.99, Math.max(rep.confidence, combined));
+  const best = Math.max(...cluster.map((f) => f.confidence));
+  const voices = new Set(llm.map((f) => f.agent ?? "llm")).size;
+  const bonus = Math.min(0.15, Math.max(0, voices - 1) * 0.05);
+  const confidence = Math.min(0.99, Math.max(rep.confidence, best + bonus));
 
   const evidence = dedupeEvidence(cluster.flatMap((f) => f.evidence ?? []));
   const agents = [...new Set(cluster.map((f) => f.agent).filter(Boolean))] as string[];
@@ -173,7 +196,10 @@ function mergeCluster(cluster: Finding[], votes: number): Finding {
     severity,
     confidence,
     evidence: evidence.length ? evidence : rep.evidence,
-    body: votes > 1 ? `${rep.body}\n\n_Corroborated by ${votes} reviewers (${agents.join(", ") || "multiple"})._` : rep.body,
+    // Agreement raises confidence (above); it is not written into the body. A
+    // reader wants the defect, not a tally of which internal pass saw it.
+    body: rep.body,
+    ...(agents.length > 1 ? { agent: agents.join("+") } : {}),
   };
 }
 

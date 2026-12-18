@@ -19,17 +19,31 @@ export async function runAgent(spec: AgentSpec, input: AgentInput, opts: Ensembl
   const model = router.modelFor(spec);
   try {
     const { response, cost } = await opts.gateway.complete(input.org, {
-      model,
-      maxTokens: opts.maxTokens ?? 2048,
+      ...(model ? { model } : {}),
+      // Room for a real answer. 2048 truncated the JSON of any agent with more
+      // than three or four findings, and a truncated reply parses as nothing.
+      maxTokens: opts.maxTokens ?? 6000,
       temperature: 0,
       system: buildSystemPrompt(spec),
-      messages: [{ role: "user", content: buildUserPrompt(input.title, input.diff, input.contextPrompt) }],
+      messages: [
+        { role: "user", content: buildUserPrompt(input.title, input.diff, input.contextPrompt, input.filesPrompt) },
+      ],
     });
     const parsed = parseAgentReply(response.text, spec);
     return { agentId: spec.id, abstained: parsed.abstained, findings: parsed.findings, model, tier: spec.tier, costUsd: cost.costUsd };
-  } catch {
-    // A single agent failing must not sink the ensemble — treat as abstain.
-    return { agentId: spec.id, abstained: true, findings: [], model, tier: spec.tier, costUsd: 0 };
+  } catch (err) {
+    // One agent failing must not sink the ensemble, but it must not be
+    // mistaken for an agent that looked and found nothing either.
+    return {
+      agentId: spec.id,
+      abstained: false,
+      failed: true,
+      error: ((err as Error)?.message ?? String(err)).slice(0, 500),
+      findings: [],
+      model,
+      tier: spec.tier,
+      costUsd: 0,
+    };
   }
 }
 
@@ -47,8 +61,9 @@ export class AgentEnsemble {
     const perAgent = await Promise.all(this.agents.map((spec) => runAgent(spec, input, this.opts)));
     const findings = perAgent.flatMap((a) => a.findings);
     const totalCostUsd = round6(perAgent.reduce((s, a) => s + a.costUsd, 0));
-    const abstainedAgents = perAgent.filter((a) => a.abstained).map((a) => a.agentId);
-    return { findings, perAgent, totalCostUsd, abstainedAgents };
+    const abstainedAgents = perAgent.filter((a) => a.abstained && !a.failed).map((a) => a.agentId);
+    const failedAgents = perAgent.filter((a) => a.failed).map((a) => a.agentId);
+    return { findings, perAgent, totalCostUsd, abstainedAgents, failedAgents };
   }
 }
 

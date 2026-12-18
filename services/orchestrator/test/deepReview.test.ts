@@ -42,8 +42,6 @@ const HEAD_SOURCE = `import { sign } from "./jwt.js";
 import { cache } from "./cache.js";
 import { db } from "./db.js";
 
-// Session helpers.
-
 function issue(user) {
   return sign(user);
 }
@@ -150,52 +148,52 @@ function wire() {
   return { github, reviewer, gateway, deepReview, systems };
 }
 
-test("the deep path runs the ensemble and the summariser, not the single-model prompt", async () => {
+/** Every inline comment and the review body, as one searchable string. */
+function posted(github: FakeGitHubClient): string {
+  const r = github.lastReview()!;
+  return [r.body, ...r.comments.map((c) => c.body)].join("\n");
+}
+
+test("the deep path runs the specialists AND the primary review, in one pass each", async () => {
   const { github, reviewer, deepReview, systems } = wire();
   const outcome = await runReview(job(), { github, reviewer, deepReview });
 
-  assert.ok(
-    systems.some((s) => s.includes("Describe a pull request")),
-    "the prose comes from its own cheap pass",
+  assert.equal(systems.filter((s) => s.includes("review agent")).length, 7, "the specialists ran in parallel");
+  assert.equal(
+    systems.filter((s) => s.includes("Cavix, a precise code reviewer")).length,
+    1,
+    "the primary reviewer reads the whole change once and writes the prose",
   );
-  assert.ok(systems.filter((s) => s.includes("review agent")).length === 7, "the specialists ran in parallel");
-  assert.ok(
-    !systems.some((s) => s.includes("Cavix, a precise code reviewer")),
-    "the old single-model prompt is not also sent, which would be paying twice",
-  );
-  // Stage 3's SAST rule and Stage 8's security agent both found the same defect
-  // on the same line. Stage 9 merged them into ONE comment rather than posting
-  // the same problem twice, which is the whole reason adjudication exists.
-  assert.equal(outcome.findingCount, 1, "two sources, one finding");
-  assert.match(github.lastReview()!.body, /SQL built by string concatenation/);
-  assert.match(github.pullBody, /Adds a DB lookup during login\./, "the summary still reaches the description");
+  assert.ok(!systems.some((s) => s.includes("Describe a pull request")), "no separate summary call is paid for");
+  // Stage 3's SAST rule and the security agent found the same defect on the
+  // same line and are merged into ONE comment. The primary pass's finding is a
+  // different defect and stays separate.
+  assert.equal(outcome.findingCount, 2, "two sources for the SQL injection, one finding; plus the primary's own");
+  assert.match(posted(github), /SQL built by string concatenation/);
+  assert.match(posted(github), /Fallback finding/);
+  assert.match(github.pullBody, /Single-model summary\./, "the summary reaches the description");
 });
 
-test("the deep path's real measurements reach the Scope module", async () => {
-  // The AST, Deterministic Pass and Ensemble rows exist for exactly this. They
-  // are absent on the single-model path because there is nothing to count, and
-  // the module never fills a row it has no measurement for.
+test("the deep path's real measurements reach the review details", async () => {
   const { github, reviewer, deepReview } = wire();
   await runReview(job(), { github, reviewer, deepReview });
   const body = github.lastReview()!.body;
-
-  assert.match(body, /\*\*AST Verification\*\* \| \d+ symbols? resolved, cross-file impact mapped/);
-  assert.match(body, /\*\*Deterministic Pass\*\* \| \d+ linter, SAST and secret tools? run over the change/);
-  assert.match(body, /\*\*Ensemble\*\* \| \d+ specialist agents? read this diff independently/);
+  assert.match(body, /\*\*Analysis:\*\* 7 specialist reviewers plus a primary review pass/);
+  assert.match(body, /\d+ deterministic scanners? on the added lines/);
+  assert.match(body, /a call graph over \d+ symbols?/);
 });
 
-test("the single-model path claims none of those stages", async () => {
+test("the primary-only path claims none of those stages", async () => {
   const { github, reviewer } = wire();
   await runReview(job(), { github, reviewer }); // no deepReview dep
   const body = github.lastReview()!.body;
-
-  assert.doesNotMatch(body, /AST Verification/);
-  assert.doesNotMatch(body, /Deterministic Pass/);
-  assert.doesNotMatch(body, /Ensemble/);
-  assert.match(body, /Fallback finding/, "and the review still happens");
+  assert.doesNotMatch(body, /specialist reviewer/);
+  assert.doesNotMatch(body, /deterministic scanner/);
+  assert.doesNotMatch(body, /call graph/);
+  assert.match(posted(github), /Fallback finding/, "and the review still happens");
 });
 
-test("a broken deep path falls back to the single pass instead of failing the review", async () => {
+test("a broken deep path still leaves the primary review, instead of failing", async () => {
   const { github, reviewer, systems } = wire();
   const broken: DeepReviewStep = async () => {
     throw new Error("index build blew up");
@@ -205,11 +203,8 @@ test("a broken deep path falls back to the single pass instead of failing the re
 
   assert.equal(github.submissions.length, 1, "the customer still gets their review");
   assert.equal(outcome.findingCount, 1);
-  assert.match(github.lastReview()!.body, /Fallback finding/);
-  assert.ok(
-    systems.some((s) => s.includes("Cavix, a precise code reviewer")),
-    "the single-model prompt is what produced it",
-  );
+  assert.match(posted(github), /Fallback finding/);
+  assert.ok(systems.some((s) => s.includes("Cavix, a precise code reviewer")), "the primary prompt produced it");
 });
 
 test("a deep review that cannot read the changed files fails soft, not loud", async () => {
@@ -250,11 +245,11 @@ test("a wide pull request still gets the ensemble, and does not claim a full sca
   await runReview({ ...job(), title: "Wide change" }, { github, reviewer, deepReview });
   const body = github.lastReview()!.body;
 
-  assert.match(body, /\*\*Ensemble\*\*/, "the seven agents still ran");
-  assert.match(body, /\*\*AST Verification\*\*/, "and the graph covered what it could read");
+  assert.match(body, /7 specialist reviewers/, "the seven agents still ran");
+  assert.match(body, /a call graph over/, "and the graph covered what it could read");
   assert.doesNotMatch(
     body,
-    /Deterministic Pass/,
+    /deterministic scanner/,
     "but the scanners saw part of the change, so that row is withheld rather than overstated",
   );
 });
@@ -380,8 +375,8 @@ test("a learned bar cannot suppress what a scanner also measured", async () => {
   // number of rejections, can take a measured fact off the pull request.
   const { github, reviewer, deepReview } = wire();
   const { fetcher } = configFetcher({ security: 0.99 });
-  const outcome = await runReview(job(), { github, reviewer, deepReview, reviewConfig: fetcher });
-  assert.equal(outcome.findingCount, 1, "the scanner's fact survives the workspace's own bar");
+  await runReview(job(), { github, reviewer, deepReview, reviewConfig: fetcher });
+  assert.match(posted(github), /SQL built by string concatenation/, "the scanner's fact survives the workspace's own bar");
 });
 
 test("no control-plane means no calibration, and the review is unaffected", async () => {
@@ -462,12 +457,17 @@ diff --git a/src/refund.js b/src/refund.js
   return { github, reviewer: new Reviewer({ gateway }), deepReview: makeDeepReviewStep({ gateway, github }) };
 }
 
-test("a cross-file change gets a call-flow diagram in its description", async () => {
+/** The sticky walkthrough comment, where the diagram lives. */
+function walkthrough(github: FakeGitHubClient): string {
+  return github.comments.find((c) => c.includes("cavix:walkthrough")) ?? "";
+}
+
+test("a cross-file change gets a call-flow diagram in its walkthrough", async () => {
   const { github, reviewer, deepReview } = crossFile();
   await runReview(job(), { github, reviewer, deepReview });
 
-  const body = github.pullBody;
-  assert.match(body, /### Call flow/);
+  const body = walkthrough(github);
+  assert.match(body, /## Sequence Diagram\(s\)/);
   assert.match(body, /```mermaid\nsequenceDiagram/);
   // The flow the graph actually resolved, both ways across the two changed
   // files, and starting from the end nothing else calls.
@@ -486,7 +486,7 @@ test("it never draws an arrow to a file it did not parse", async () => {
   // measure. The diagram is of the change, not of the codebase.
   const { github, reviewer, deepReview } = crossFile();
   await runReview(job(), { github, reviewer, deepReview });
-  const body = github.pullBody;
+  const body = walkthrough(github);
   assert.match(body, /```mermaid/, "there is a diagram");
   assert.doesNotMatch(body, /audit\.js/, "but the unparsed file is not a lifeline");
   assert.doesNotMatch(body, /writeAudit/, "and its call is not an arrow");
@@ -509,8 +509,8 @@ test("the single-model path posts no diagram, because nothing measured a flow", 
   // a guess with arrows on it, so there simply is not one.
   const { github, reviewer } = crossFile();
   await runReview(job(), { github, reviewer });
+  assert.doesNotMatch(walkthrough(github), /mermaid/);
   assert.doesNotMatch(github.pullBody, /mermaid/);
-  assert.doesNotMatch(github.pullBody, /Call flow/);
 });
 
 test("a broken trace costs the diagram, never the review", async () => {
@@ -523,6 +523,6 @@ test("a broken trace costs the diagram, never the review", async () => {
     reviewer,
     deepReview: async (input) => ({ ...(await step(input)), trace: undefined }),
   });
-  assert.equal(outcome.findingCount, 1, "the review is unaffected");
-  assert.doesNotMatch(github.pullBody, /Call flow/);
+  assert.equal(outcome.findingCount, 2, "the review is unaffected");
+  assert.doesNotMatch(walkthrough(github), /mermaid/);
 });

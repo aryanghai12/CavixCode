@@ -61,10 +61,25 @@ const responder = () =>
   JSON.stringify({
     summary:
       "Replaces the parameterised login query with one built by string concatenation, so untrusted input reaches the SQL text.",
+    releaseNotes: [
+      { category: "Improvements", items: ["Login lookups build their SQL inline instead of through bound parameters."] },
+    ],
+    changes: [
+      {
+        label: "Login query",
+        files: ["src/auth.mjs"],
+        summary: "Builds the login SQL by concatenating the username and password into the statement.",
+      },
+    ],
     walkthrough: [
       { path: "src/auth.mjs", summary: "Build the login query by concatenation instead of parameters" },
     ],
+    checks: [
+      { name: "Title check", status: "pass", explanation: "The title describes the change to the login lookup." },
+      { name: "Description check", status: "fail", explanation: "The description says it speeds up the lookup, but the change only rewrites how the SQL is built." },
+    ],
     effort: 3,
+    effortMinutes: 15,
     findings: [
       {
         path: "src/auth.mjs",
@@ -139,12 +154,19 @@ async function main() {
     github,
     verifier: new Verifier({
       sandbox: new LocalSandboxBackend(),
-      testGen: new FakeTestGenerator(() => ({
-        testPath: "auth.exploit.test.mjs",
-        testCode: EXPLOIT_TEST,
-        fix: { path: "src/auth.mjs", content: FIXED_SOURCE },
-        semantics: "exploit-passes-on-vuln",
-      })),
+      // Only the SQL injection has an executable repro. Every other finding
+      // gets none (null), so it stays unproven: handing it the exploit would
+      // stamp a maintainability note as "verified" with an unrelated transcript.
+      testGen: new FakeTestGenerator((finding) =>
+        finding.path === "src/auth.mjs" && finding.category === "security" && /SQL injection/i.test(finding.title)
+          ? {
+              testPath: "auth.exploit.test.mjs",
+              testCode: EXPLOIT_TEST,
+              fix: { path: "src/auth.mjs", content: FIXED_SOURCE },
+              semantics: "exploit-passes-on-vuln",
+            }
+          : null,
+      ),
     }),
     logger: jsonLogger,
   });
@@ -176,6 +198,8 @@ async function main() {
   console.log(
     `event: ${review.event}   inline: ${review.comments.length}   verified: ${outcome.verifiedCount}   suppressed: ${outcome.suppressedCount}   latency: ${elapsed}ms`,
   );
+  const walkthrough = github.comments.find((c) => c.includes("cavix:walkthrough"));
+  if (walkthrough) console.log("\n[walkthrough comment]\n" + walkthrough);
   console.log("\n[review comment]\n" + review.body);
   for (const c of review.comments) {
     console.log(`\n[inline] ${c.path}:${c.line}\n` + c.body);

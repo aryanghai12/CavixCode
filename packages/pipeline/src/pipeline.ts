@@ -1,4 +1,4 @@
-import type { Finding } from "@cavix/core";
+import { addedLines, numberLines, renderDiffForModel, type Finding } from "@cavix/core";
 import type { CodeIndex, Embedder } from "@cavix/analyzer";
 import { runDeterministic } from "@cavix/deterministic";
 import { PolicyEngine, type OrgPolicyConfig } from "@cavix/policy";
@@ -47,6 +47,8 @@ export interface Phase1Deps {
    */
   thresholdByCategory?: Record<string, number>;
   budgetTokens?: number;
+  /** Bound on the full-file context handed to agents. Default 60k chars. */
+  filesBudgetChars?: number;
 }
 
 export interface Phase1Input {
@@ -71,6 +73,16 @@ export interface Phase1Result {
   toolsSkipped: string[];
   policyCount: number;
   ensembleAbstained: string[];
+  /** Agents whose model call failed outright, with the first error seen. */
+  ensembleFailed: string[];
+  ensembleError?: string;
+  /**
+   * Tool findings dropped because they sit on lines this pull request did not
+   * add. A secret scanner reading the whole file reports a placeholder on line
+   * 118 of a file whose diff touched line 140; that is not this change's
+   * finding, and posting it as one is the false positive people remember.
+   */
+  outOfDiffDropped: number;
   /** Repository rules that matched the changed paths and were put in front of the model. */
   rulesApplied: number;
   /**
@@ -108,10 +120,19 @@ export async function runPhase1Review(input: Phase1Input, deps: Phase1Deps): Pro
   // it by hand in every review since.
   const rules = collectRules(deps.sourceFiles);
 
-  const [deterministic, context] = await Promise.all([
+  const [rawDeterministic, context] = await Promise.all([
     runDeterministic({ files: deps.sourceFiles }),
     assembler.assemble({ org: input.org, diff: input.diff, rules }),
   ]);
+
+  // Tools read whole files. Only what this change WROTE is this change's
+  // finding: everything else was there before the pull request and will be
+  // there after it, and reporting it here is noise at best and, for a secret
+  // scanner matching a demo placeholder, an alarming false positive.
+  const added = addedLines(input.diff);
+  const deterministicFindings = rawDeterministic.findings.filter((f) => added.get(f.path)?.has(f.line) === true);
+  const outOfDiffDropped = rawDeterministic.findings.length - deterministicFindings.length;
+  const deterministic = { ...rawDeterministic, findings: deterministicFindings };
 
   // Stage 3c policy gate (OFF by default → []).
   const policyFindings = policyEngine.evaluate(
@@ -124,9 +145,21 @@ export async function runPhase1Review(input: Phase1Input, deps: Phase1Deps): Pro
   const ensembleResult = await ensemble.run({
     org: input.org,
     title: input.title,
-    diff: input.diff,
+    // Line-numbered, so a model copies a line number instead of computing it.
+    diff: renderDiffForModel(input.diff),
     contextPrompt: renderContextPrompt(context),
+    filesPrompt: renderFilesForModel(deps.sourceFiles, input.diff, deps.filesBudgetChars),
   });
+
+  // Every agent failed: the model is unreachable, the id is wrong for this
+  // provider, the key is bad. That is not a clean review, and returning one
+  // here is exactly how the deep path used to post "no issues" on every pull
+  // request for workspaces whose provider rejected the routed model. Throw, so
+  // the caller falls back or reports the failure where a human can see it.
+  if (ensembleResult.failedAgents.length > 0 && ensembleResult.failedAgents.length === ensembleResult.perAgent.length) {
+    const first = ensembleResult.perAgent.find((a) => a.error)?.error ?? "unknown error";
+    throw new Error(`every review agent failed: ${first}`);
+  }
 
   // Stage 8b — the critic's deterministic screen, before adjudication.
   //
@@ -186,10 +219,60 @@ export async function runPhase1Review(input: Phase1Input, deps: Phase1Deps): Pro
     toolsSkipped: deterministic.toolsSkipped,
     policyCount: policyFindings.length,
     ensembleAbstained: ensembleResult.abstainedAgents,
+    ensembleFailed: ensembleResult.failedAgents,
+    ...(ensembleResult.failedAgents.length > 0
+      ? { ensembleError: ensembleResult.perAgent.find((a) => a.error)?.error ?? "" }
+      : {}),
+    outOfDiffDropped,
     rulesApplied: context.items.filter((i) => i.kind === "rule").length,
     droppedCount: adjudicated.dropped.length,
     clusters: adjudicated.clusters,
     immutableKept: adjudicated.immutableKept,
     totalCostUsd: ensembleResult.totalCostUsd,
   };
+}
+
+/**
+ * The changed files as the agents should read them: whole, line-numbered, and
+ * bounded. Files are ordered by how much of them the diff touches, so on a wide
+ * pull request the budget goes to the files with the most changed code.
+ */
+export function renderFilesForModel(
+  files: readonly SourceFile[],
+  diff: string,
+  budgetChars = 60_000,
+): string {
+  if (files.length === 0) return "";
+  const added = addedLines(diff);
+  const ordered = [...files].sort((a, b) => (added.get(b.path)?.size ?? 0) - (added.get(a.path)?.size ?? 0));
+  const out: string[] = [];
+  let used = 0;
+  for (const f of ordered) {
+    if (!added.has(f.path)) continue;
+    const lines = f.content.split("\n").length;
+    let body: string;
+    if (f.content.length <= 24_000) {
+      body = numberLines(f.content);
+    } else {
+      // Too large to send whole: send windows around what changed.
+      const changed = [...(added.get(f.path) ?? [])].sort((a, b) => a - b);
+      const windows: string[] = [];
+      let lastEnd = 0;
+      for (const ln of changed) {
+        if (ln <= lastEnd) continue;
+        windows.push(numberLines(f.content, { center: ln, radius: 40 }));
+        lastEnd = ln + 40;
+        if (windows.join("\n").length > 20_000) break;
+      }
+      body = windows.join("\n...\n");
+    }
+    const block = `### ${f.path} (${lines} lines)\n${body}`;
+    if (used + block.length > budgetChars) {
+      out.push(`### ${f.path} (omitted for length)`);
+      continue;
+    }
+    out.push(block);
+    used += block.length;
+  }
+  return out.join("\n\n");
 }

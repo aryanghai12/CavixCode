@@ -45,6 +45,11 @@ export interface DeepReviewInput {
    * review did before this existed.
    */
   thresholdByCategory?: Record<string, number>;
+  /**
+   * The changed files at head, when the caller already read them. Saves the
+   * step re-fetching what the primary review just fetched.
+   */
+  sources?: Array<{ path: string; content: string }>;
 }
 
 export interface DeepReviewResult {
@@ -140,7 +145,7 @@ export function makeDeepReviewStep(opts: DeepReviewOptions): DeepReviewStep {
     //
     // What it must not do is then CLAIM full coverage, so `fullyScanned` is
     // reported and the caller drops the Deterministic Pass row when it is false.
-    const sourceFiles = await fetchSources(opts.github, input.ref, paths);
+    const sourceFiles = input.sources && input.sources.length > 0 ? input.sources : await fetchSources(opts.github, input.ref, paths);
     if (sourceFiles.length === 0) throw new Error("could not read any of the changed files");
     const fullyScanned = sourceFiles.length === paths.length;
     if (!fullyScanned) {
@@ -197,6 +202,9 @@ export function makeDeepReviewStep(opts: DeepReviewOptions): DeepReviewStep {
       tools_skipped: result.toolsSkipped.length,
       deterministic: result.deterministicCount,
       abstained: result.ensembleAbstained.length,
+      failed: result.ensembleFailed.length,
+      ...(result.ensembleError ? { agent_error: result.ensembleError.slice(0, 200) } : {}),
+      out_of_diff_tool_findings_dropped: result.outOfDiffDropped,
       dropped: result.droppedCount,
       surfaced: result.findings.length,
       calibrated_categories: Object.keys(learned).length,
@@ -209,8 +217,8 @@ export function makeDeepReviewStep(opts: DeepReviewOptions): DeepReviewStep {
       deterministicCount: result.deterministicCount,
       toolsRun: result.toolsRun.length,
       fullyScanned,
-      // Seven specialists run; the ones that had nothing to say abstain.
-      ensembleAgents: 7 - result.ensembleAbstained.length,
+      // Seven specialists ran; count the ones that actually answered.
+      ensembleAgents: Math.max(0, 7 - result.ensembleFailed.length),
       abstained: result.ensembleAbstained,
       droppedCount: result.droppedCount,
       calibratedCategories: Object.keys(learned).length,

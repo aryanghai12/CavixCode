@@ -65,6 +65,11 @@ export class SecretScanner implements Scanner {
         let seen = 0;
         for (const m of file.content.matchAll(p.re)) {
           if (m.index === undefined) continue;
+          // The generic pattern matches any `apiKey: "..."`. Demo values, test
+          // fixtures and env lookups are not leaks, and flagging one as a high
+          // severity secret is the fastest way to teach a team to ignore the
+          // scanner. Provider-shaped patterns (AKIA..., ghp_...) skip this.
+          if (p.id === "generic-api-key" && !looksLikeRealSecret(m[0], file.path)) continue;
           if (++seen > MAX_MATCHES_PER_FILE) break;
           out.push({
             path: file.path,
@@ -82,4 +87,39 @@ export class SecretScanner implements Scanner {
     }
     return out;
   }
+}
+
+/** Words that mark a value as a stand-in rather than a credential. */
+const PLACEHOLDER =
+  /(?:demo|example|sample|dummy|fake|mock|test|fixture|placeholder|changeme|change[_-]?me|your[_-]|my[_-]?(?:api|secret|token)|xxx|redacted|todo|replace|insert|lorem|foo|bar|baz|qwerty|password123|secret123|not[_-]?a[_-]?real|<[^>]+>|\$\{|\{\{|process\.env|os\.environ|getenv)/i;
+
+/** Paths that hold fixtures and examples, not deployed configuration. */
+const FIXTURE_PATH = /(?:^|\/)(?:test|tests|__tests__|spec|specs|fixtures?|examples?|samples?|demo|docs?|mocks?)(?:\/|$)|\.(?:test|spec)\.[a-z]+$|(?:^|\/)demo\.[a-z]+$|\.md$/i;
+
+/**
+ * Does a generic `key = "value"` match look like a real credential?
+ *
+ * Real keys are long and random. Placeholders are words. So: reject anything
+ * carrying a placeholder word, anything in a fixture path, and anything whose
+ * value has too little entropy to be generated.
+ */
+export function looksLikeRealSecret(match: string, path: string): boolean {
+  if (FIXTURE_PATH.test(path)) return false;
+  const value = /["']([^"']+)["']/.exec(match)?.[1] ?? "";
+  if (value.length < 16) return false;
+  if (PLACEHOLDER.test(value)) return false;
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(value)).length;
+  if (classes < 2) return false;
+  return shannon(value) >= 3.3;
+}
+
+function shannon(s: string): number {
+  const counts = new Map<string, number>();
+  for (const ch of s) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let h = 0;
+  for (const n of counts.values()) {
+    const p = n / s.length;
+    h -= p * Math.log2(p);
+  }
+  return h;
 }

@@ -21,11 +21,27 @@ export interface AgentInput {
   diff: string;
   /** Assembled Stage 7 context (cross-file snippets, discussions). */
   contextPrompt: string;
+  /**
+   * The full head content of the changed files, line-numbered, when the caller
+   * has it. A diff hunk shows three lines of context; deciding whether a null
+   * check is missing needs the function, and deciding whether it is handled
+   * elsewhere needs the file. Optional, and bounded by the caller.
+   */
+  filesPrompt?: string;
 }
 
 export interface AgentOutput {
   agentId: string;
   abstained: boolean;
+  /**
+   * The call failed (provider error, unknown model, timeout). NOT the same as
+   * abstaining: an abstention is a judgment about the code, a failure is no
+   * judgment at all, and counting one as the other is how a review whose every
+   * agent 404'd was reported as clean.
+   */
+  failed?: boolean;
+  /** The failure, when `failed`. Provider message, trimmed. */
+  error?: string;
   findings: Finding[];
   model: string;
   tier: ModelTier;
@@ -37,6 +53,8 @@ export interface EnsembleResult {
   perAgent: AgentOutput[];
   totalCostUsd: number;
   abstainedAgents: string[];
+  /** Agents whose call failed outright. See AgentOutput.failed. */
+  failedAgents: string[];
 }
 
 export interface ModelRouter {

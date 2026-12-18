@@ -25,7 +25,7 @@ export {
 } from "./azure/rest.ts";
 
 export { Reviewer, type ReviewInput, type AskInput, type AskResult } from "./reviewer/reviewer.ts";
-export { parseModelReview, extractJsonObject } from "./reviewer/parse.ts";
+export { parseModelReview, extractJsonObject, parseJudgeReply, parseResolutionReply } from "./reviewer/parse.ts";
 export { REVIEW_SYSTEM_PROMPT, buildUserMessage } from "./reviewer/prompt.ts";
 
 export {
@@ -35,6 +35,12 @@ export {
   plain,
   inlineFingerprint,
   fingerprintFromComment,
+  buildWalkthroughComment,
+  buildResolvedComment,
+  pullUrl,
+  isNitpick,
+  WALKTHROUGH_MARKER,
+  APPROVED_MARKERS,
   SUMMARY_START,
   SUMMARY_END,
   type BuiltReview,
@@ -157,6 +163,7 @@ export {
   isZeroQuota,
   deadModelFrom,
   cleanUp,
+  stripCavixBlocks,
   ReviewCheck,
   type ReviewOutcome,
   type ReviewWorkflowDeps,

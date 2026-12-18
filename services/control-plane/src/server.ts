@@ -1495,6 +1495,7 @@ async function apiRoute(
     // Only ever an https link. An attacker-controlled URL here would otherwise
     // become a javascript: link rendered inside the dashboard.
     const link = safeReviewUrl(body.url);
+    const prLink = safeReviewUrl(body.prUrl);
     reviewsRecorded.inc({ outcome: "stored" });
     const record = store.saveReview({
       org,
@@ -1502,6 +1503,7 @@ async function apiRoute(
       pr: Number(body.pr),
       title: String(body.title ?? ""),
       ...(link ? { url: link } : {}),
+      ...(prLink ? { prUrl: prLink } : {}),
       findings: Array.isArray(body.findings) ? body.findings : [],
       // What the review cost and how it ran. The orchestrator has always known
       // these; until now it never sent them, so the dashboard could say what
