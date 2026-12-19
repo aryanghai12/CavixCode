@@ -101,6 +101,7 @@ function annotate(f: Finding, r: VerificationResult): Finding {
       reproduced: r.reproduced,
       fixWorks: r.fixWorks,
       suitePasses: r.suitePasses,
+      ...(r.fixSource ? { fixSource: r.fixSource } : {}),
       reason: r.reason,
       testPath: r.testPath,
       steps: r.logs.map((l) => ({ step: l.step, cmd: l.cmd, code: l.code, timedOut: l.timedOut })),

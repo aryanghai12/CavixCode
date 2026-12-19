@@ -35,6 +35,8 @@ var commandAliases = map[string]string{
 	"summarize": "summary",
 	"ask":       "ask",
 	"configure": "configure",
+	"fix":       "fix",
+	"autofix":   "fix",
 }
 
 // ParsedCommand is a recognized "@handle <cmd> [args]" instruction.

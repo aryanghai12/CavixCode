@@ -180,17 +180,49 @@ test("a finding that cannot be anchored keeps its full detail under 'Outside dif
   assert.match(body, /\*\*Actionable comments posted: 1\*\*/);
   assert.match(body, /<summary>⚠️ Outside diff range comments \(1\)<\/summary>/);
   assert.match(body, /These lines are not part of the diff, so they cannot carry an inline comment\./);
-  assert.match(body, /\| 🟠 Major \| SQL injection via string concatenation \| \[`src\/auth\.js:999`\]\S+ \| below, outside the diff \|/, "listed in the overview");
+
   assert.match(body, /The full explanation, not just a title\./);
   assert.match(body, /\[`999`\]\(https:\/\/github\.com\/acme\/widgets\/blob\/abc1234def\/src\/auth\.js#L999\)/);
 });
 
-test("the review opens with every actionable finding at a glance, worst first", () => {
+test("findings posted inline are not repeated in a table in the review body", () => {
   const minor = finding({ line: 13, severity: "medium", category: "correctness", title: "Return value dropped", suggestion: undefined });
   const body = buildReviewSubmission(resultWith(minor, finding()), DIFF, { ref: REF }).submission.body;
-  const table = body.slice(body.indexOf("| Severity | Finding | Location | Detail |"));
-  assert.ok(table.indexOf("SQL injection") < table.indexOf("Return value dropped"), "worst first");
-  assert.match(body, /\| 🟡 Minor \| Return value dropped \| \[`src\/auth\.js:13`\]\S+ \| inline comment \|/);
+  assert.doesNotMatch(body, /\| Severity \| Finding \|/);
+  assert.match(body, /\*\*Actionable comments posted: 2\*\*/);
+});
+
+test("the review body carries one prompt for an AI agent covering every finding", () => {
+  const minor = finding({ line: 13, severity: "medium", category: "correctness", title: "Return value dropped", suggestion: undefined });
+  const off = finding({ line: 999, title: "Caller ignores the result", suggestion: undefined });
+  const nit = finding({ line: 12, severity: "low", category: "maintainability", title: "Name the magic number", suggestion: undefined });
+  const body = buildReviewSubmission(resultWith(minor, finding(), off, nit), DIFF, { ref: REF }).submission.body;
+  const block = body.slice(body.indexOf("<summary>🤖 Prompt for all review comments with AI agents</summary>"));
+  assert.ok(block.length < body.length, "the section exists");
+  assert.match(block, /Inline comments:\n\nIn src\/auth\.js:\n- Around line 12: SQL injection via string concatenation\./);
+  assert.match(block, /- Around line 13: Return value dropped\./);
+  assert.match(block, /Outside diff range comments:\n\nIn src\/auth\.js:\n- Around line 999: Caller ignores the result\./);
+  assert.match(block, /Nitpick comments:[\s\S]*Name the magic number/);
+});
+
+test("a review with suggested fixes says how to get them as a pull request, on GitHub only", () => {
+  const github = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF }).submission.body;
+  assert.match(github, /> \*\*Fix with Cavix:\*\* comment `@cavixcode fix`/);
+  const gitlab = buildReviewSubmission(resultWith(finding()), DIFF, { ref: REF, platform: "gitlab" }).submission.body;
+  assert.doesNotMatch(gitlab, /@cavixcode fix/);
+});
+
+test("a suggestion the sandbox watched fail is not offered as one click", () => {
+  const failed = finding({
+    verification: {
+      status: "VERIFIED", exploit: true, reproduced: true, fixWorks: true, fixSource: "generated", reason: "r",
+      steps: [{ step: "repro", cmd: "node --test t", code: 0 }, { step: "after-fix", cmd: "node --test t", code: 1 }],
+    },
+  });
+  const c = buildReviewSubmission(resultWith(failed), DIFF, { ref: REF }).submission.comments[0].body;
+  assert.doesNotMatch(c, /```suggestion/);
+  assert.match(c, /The sandbox did not confirm this exact change/);
+  assert.match(c, /a corrected version resolves it/);
 });
 
 test("a clean review says so plainly", () => {

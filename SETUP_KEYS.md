@@ -126,7 +126,7 @@ product you use the GitHub **App** instead (③) — don't ship this to customer
 7. **Repository access:** choose **Only select repositories** → pick the test repo
    you'll try Cavix on.
 8. **Permissions → Repository permissions**, set these to the access shown:
-   - **Contents:** Read‑only
+   - **Contents:** Read‑only (choose **Read and write** if you want `@cavixcode fix` to open fix pull requests)
    - **Pull requests:** Read and write
    - **Issues:** Read and write
    - **Checks:** Read and write

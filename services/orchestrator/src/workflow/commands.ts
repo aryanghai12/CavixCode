@@ -25,7 +25,8 @@ export type CommandName =
   | "pause"
   | "resume"
   | "help"
-  | "configure";
+  | "configure"
+  | "fix";
 
 /**
  * Hidden marker that means "a human asked Cavix to stop reviewing this PR".
@@ -85,6 +86,12 @@ export interface CommandDeps {
    * the reply can state a number it measured.
    */
   clearLedger?: () => Promise<number>;
+  /**
+   * Open a draft pull request applying the open findings' suggestions, and
+   * return what to tell the person who asked. Absent where the host or the
+   * deployment cannot open one.
+   */
+  openFix?: () => Promise<string>;
   logger?: { info(msg: string, meta?: Record<string, unknown>): void };
 }
 
@@ -127,6 +134,14 @@ export async function dispatchCommand(
 
     case "resume":
       await setPaused(deps, ref, false);
+      return noReview();
+
+    case "fix":
+      await deps.say(
+        deps.openFix
+          ? await deps.openFix()
+          : "**Fix pull requests are not available here.** This host or deployment cannot open one; apply the committable suggestions on the review instead.",
+      );
       return noReview();
 
     case "configure":
@@ -283,6 +298,7 @@ Mention Cavix on any pull request to run one of these.
 | \`@cavixcode review\` | Full review of the current head. Clears Cavix's earlier comments first, and un-pauses. |
 | \`@cavixcode summary\` | Rewrites just the summary in the pull request description. No findings, no inline comments. |
 | \`@cavixcode <question>\` | Answers a question about this change, for example \`@cavixcode does this handle a webhook retry?\` |
+| \`@cavixcode fix\` | Opens a draft pull request against this branch that applies the review's suggested fixes. |
 | \`@cavixcode resolve\` | Dismisses Cavix's blocking review and removes its inline comments. |
 | \`@cavixcode pause\` | Stops automatic reviews on this pull request. |
 | \`@cavixcode resume\` | Starts them again. |

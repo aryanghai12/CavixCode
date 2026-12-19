@@ -17,6 +17,8 @@ import {
   type ReactionContent,
   type ReviewSubmission,
   type WorkflowRun,
+  type FixPullRequest,
+  FixPrRefused,
   MAX_PLAUSIBLE_RUN_MS,
 } from "./client.ts";
 
@@ -585,6 +587,96 @@ export class RestGitHubClient implements ReviewPlatform {
       /* fall through */
     }
     return { kind: "unknown", login: "" };
+  }
+
+  async openFixPullRequest(
+    ref: PullRef,
+    req: FixPullRequest,
+  ): Promise<{ number: number; htmlUrl: string; updated: boolean }> {
+    const repo = `${this.baseUrl}/repos/${ref.owner}/${ref.repo}`;
+    const call = async <T>(method: string, url: string, body?: unknown): Promise<{ status: number; data: T }> => {
+      const res = await this.fetchImpl(url, {
+        method,
+        headers: {
+          ...(await this.headers(ref, "application/vnd.github+json")),
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const text = await res.text();
+      return { status: res.status, data: (text ? JSON.parse(text) : {}) as T };
+    };
+    const must = <T>(r: { status: number; data: T }, what: string): T => {
+      if (r.status === 403 || r.status === 404) {
+        throw new FixPrRefused(
+          `GitHub refused to ${what} (HTTP ${r.status}). The Cavix GitHub App needs **Contents: Read and write** and ` +
+            "**Pull requests: Read and write** on this repository to open a fix pull request.",
+        );
+      }
+      if (r.status < 200 || r.status >= 300) {
+        throw new Error(`github: ${what} HTTP ${r.status}: ${JSON.stringify(r.data).slice(0, 200)}`);
+      }
+      return r.data;
+    };
+
+    const pull = must(
+      await call<{ head?: { ref?: string; sha?: string; repo?: { full_name?: string } | null } }>("GET", `${repo}/pulls/${ref.number}`),
+      "read the pull request",
+    );
+    const headRef = pull.head?.ref;
+    const headSha = pull.head?.sha;
+    if (!headRef || !headSha) throw new Error("github: the pull request has no head branch");
+    if ((pull.head?.repo?.full_name ?? "").toLowerCase() !== `${ref.owner}/${ref.repo}`.toLowerCase()) {
+      throw new FixPrRefused(
+        "This pull request comes from a fork, and Cavix cannot open a branch in someone else's repository. " +
+          "Apply the committable suggestions on the review instead.",
+      );
+    }
+
+    // One commit on top of the pull request's head: blobs, a tree over the
+    // head's tree, the commit, then the branch pointing at it.
+    const base = must(await call<{ tree?: { sha?: string } }>("GET", `${repo}/git/commits/${headSha}`), "read the head commit");
+    const tree: Array<{ path: string; mode: string; type: string; sha: string }> = [];
+    for (const f of req.files) {
+      const blob = must(await call<{ sha: string }>("POST", `${repo}/git/blobs`, { content: f.content, encoding: "utf-8" }), "write a file");
+      tree.push({ path: f.path, mode: "100644", type: "blob", sha: blob.sha });
+    }
+    const newTree = must(await call<{ sha: string }>("POST", `${repo}/git/trees`, { base_tree: base.tree?.sha, tree }), "build the tree");
+    const commit = must(
+      await call<{ sha: string }>("POST", `${repo}/git/commits`, { message: req.commitMessage, tree: newTree.sha, parents: [headSha] }),
+      "create the commit",
+    );
+    const created = await call("POST", `${repo}/git/refs`, { ref: `refs/heads/${req.branch}`, sha: commit.sha });
+    if (created.status === 422) {
+      // The branch is Cavix's own from an earlier "@cavixcode fix": move it.
+      must(await call("PATCH", `${repo}/git/refs/heads/${encodeURI(req.branch)}`, { sha: commit.sha, force: true }), "update the fix branch");
+    } else {
+      must(created, "create the fix branch");
+    }
+
+    const opened = await call<{ number?: number; html_url?: string }>("POST", `${repo}/pulls`, {
+      title: req.title,
+      head: req.branch,
+      base: headRef,
+      body: req.body,
+      draft: true,
+    });
+    if (opened.status === 422) {
+      // One fix pull request per pull request: refresh the open one.
+      const open = must(
+        await call<Array<{ number: number; html_url: string }>>(
+          "GET",
+          `${repo}/pulls?state=open&head=${encodeURIComponent(`${ref.owner}:${req.branch}`)}`,
+        ),
+        "find the open fix pull request",
+      );
+      const existing = open[0];
+      if (!existing) throw new Error(`github: could not open the fix pull request: ${JSON.stringify(opened.data).slice(0, 200)}`);
+      must(await call("PATCH", `${repo}/pulls/${existing.number}`, { body: req.body, title: req.title }), "update the fix pull request");
+      return { number: existing.number, htmlUrl: existing.html_url, updated: true };
+    }
+    const pr = must(opened, "open the fix pull request");
+    return { number: pr.number ?? 0, htmlUrl: pr.html_url ?? "", updated: false };
   }
 
   async postReview(ref: PullRef, review: ReviewSubmission): Promise<PostedReview> {

@@ -2,6 +2,8 @@ import {
   FULL_CAPABILITIES,
   REVIEW_MARKER,
   SUPERSEDED_MARKER,
+  FixPrRefused,
+  type FixPullRequest,
   type AuthIdentity,
   type CheckRunInput,
   type DiffLimitation,
@@ -278,6 +280,18 @@ export class FakeGitHubClient implements ReviewPlatform {
         ...(commitId ? { commitId } : {}),
         ...(body.includes(SUPERSEDED_MARKER) ? { superseded: true } : {}),
       }));
+  }
+
+  /** Fix pull requests opened through `openFixPullRequest`, newest last. */
+  readonly fixPrs: Array<{ ref: PullRef; req: FixPullRequest }> = [];
+  /** Make `openFixPullRequest` refuse, the way a fork or a missing permission does. */
+  refuseFixPr = "";
+
+  async openFixPullRequest(ref: PullRef, req: FixPullRequest): Promise<{ number: number; htmlUrl: string; updated: boolean }> {
+    if (this.refuseFixPr) throw new FixPrRefused(this.refuseFixPr);
+    const updated = this.fixPrs.some((p) => p.req.branch === req.branch);
+    this.fixPrs.push({ ref, req });
+    return { number: 900 + this.fixPrs.length, htmlUrl: `https://github.com/${ref.owner}/${ref.repo}/pull/${900 + this.fixPrs.length}`, updated };
   }
 
   async updateReviewBody(_ref: PullRef, reviewId: number, body: string): Promise<void> {

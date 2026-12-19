@@ -21,6 +21,8 @@ func TestParseCommand(t *testing.T) {
 		{"@cavix review", true, "review", ""},
 		{"hey @cavix review please", true, "review", "please"},
 		{"@Cavix RESOLVE", true, "resolve", ""},
+		{"@cavix fix", true, "fix", ""},
+		{"@cavix autofix", true, "fix", ""},
 		{"@cavix re-review", true, "review", ""},
 		{"@cavix pause", true, "pause", ""},
 		{"@cavix", true, "help", ""},

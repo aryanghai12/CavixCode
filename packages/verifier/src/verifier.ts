@@ -97,6 +97,13 @@ export class Verifier {
       return inconclusive(exploit, `could not write a reproduction: ${(err as Error).message}`, logs, 0);
     }
     if (!generated || !generated.testCode.trim()) return inconclusive(exploit, "no test generated", logs, costUsd);
+    generated = { ...generated, testPath: reproPath(generated.testPath, ctx.files, setup.testPathFor("case")) };
+    // The fix the sandbox checks is the one the review will OFFER: the finding's
+    // own suggestion applied to its lines. The generator's full-file rewrite is
+    // the fallback when there is no suggestion. Checking the generator's fix and
+    // then posting a different suggestion under "suggested fix resolves it"
+    // claimed a proof for code that never ran.
+    const suggested = applySuggestion(finding, ctx.files);
 
     const sbx = await this.sandbox.provision(this.spec);
     try {
@@ -125,11 +132,37 @@ export class Verifier {
       // Reproduced. Optionally apply the fix and re-run, then the suite.
       let fixWorks: boolean | undefined;
       let suitePasses: boolean | undefined;
-      if (generated.fix) {
-        await sbx.writeFile(generated.fix.path, generated.fix.content);
-        const r2 = await sbx.exec(tcmd.cmd, tcmd.args);
-        logs.push(step("after-fix", tcmd, r2));
-        fixWorks = generated.semantics === "test-fails-on-bug" ? r2.code === 0 : r2.code !== 0;
+      let fixSource: "suggestion" | "generated" | undefined;
+      let applied: { path: string; content: string } | undefined;
+      // The posted suggestion first, the generator's rewrite second. A
+      // suggestion a model wrote as prose ("use i < arr.length") does not
+      // parse as code, and must not cost the finding the fix that does work.
+      const candidates: Array<{ source: "suggestion" | "generated"; fix: { path: string; content: string } }> = [
+        ...(suggested ? [{ source: "suggestion" as const, fix: suggested }] : []),
+        ...(generated.fix ? [{ source: "generated" as const, fix: generated.fix }] : []),
+      ];
+      if (candidates.length > 0) {
+        let last: { r: Awaited<ReturnType<typeof sbx.exec>> } | undefined;
+        for (const c of candidates) {
+          const original = ctx.files.find((f) => f.path === c.fix.path);
+          await sbx.writeFile(c.fix.path, c.fix.content);
+          const r2 = await sbx.exec(tcmd.cmd, tcmd.args);
+          last = { r: r2 };
+          const works = generated.semantics === "test-fails-on-bug" ? r2.code === 0 : r2.code !== 0;
+          if (works) {
+            fixWorks = true;
+            fixSource = c.source;
+            applied = c.fix;
+            break;
+          }
+          // Put the file back before the next candidate, so it is judged on
+          // its own and not on top of a rewrite that already failed.
+          if (original) await sbx.writeFile(original.path, original.content);
+          else await sbx.removeFile(c.fix.path);
+        }
+        logs.push(step("after-fix", tcmd, last!.r));
+        if (fixWorks !== true) fixWorks = false;
+        if (applied) await sbx.writeFile(applied.path, applied.content);
 
         // Take the generated test back out before running the repo's own suite.
         // Otherwise the suite is judged on a test Cavix wrote — and for an
@@ -142,10 +175,23 @@ export class Verifier {
         suitePasses = r3.code === 0;
       }
 
+      const fixed = fixSource === "suggestion" ? "the suggested fix resolves it" : "a corrected version resolves it";
       const reason = exploit
-        ? "PoC exploit demonstrated the vulnerability in the sandbox"
-        : "bug reproduced by a failing test in the sandbox" + (fixWorks ? "; suggested fix resolves it" : "");
-      return { status: "VERIFIED", reproduced: true, fixWorks, suitePasses, exploit, logs, reason, costUsd, testPath: generated.testPath, testCode: generated.testCode, appliedFix: generated.fix ? [generated.fix] : undefined };
+        ? "PoC exploit demonstrated the vulnerability in the sandbox" + (fixWorks ? `; ${fixed}` : "")
+        : "bug reproduced by a failing test in the sandbox" + (fixWorks ? `; ${fixed}` : "");
+      return {
+        status: "VERIFIED",
+        reproduced: true,
+        fixWorks,
+        suitePasses,
+        exploit,
+        logs,
+        reason,
+        costUsd,
+        testPath: generated.testPath,
+        testCode: generated.testCode,
+        ...(applied ? { appliedFix: [applied], fixSource } : {}),
+      };
     } catch (err) {
       return inconclusive(exploit, `sandbox error: ${(err as Error).message}`, logs, costUsd);
     } finally {
@@ -166,6 +212,50 @@ export class Verifier {
       }
     }
   }
+}
+
+/**
+ * Where the reproduction is written: the generator's path, unless it would
+ * overwrite a file of the repository.
+ *
+ * A generator once named its repro after the pull request's own test file, so
+ * the sandbox overwrote the real tests with Cavix's, and the "suite" step then
+ * deleted them. The directory is kept, because the test's relative imports were
+ * written from there.
+ */
+export function reproPath(wanted: string, files: ReadonlyArray<{ path: string }>, fallback: string): string {
+  const clean = wanted.replace(/^\.?\/+/, "");
+  const taken = new Set(files.map((f) => f.path));
+  const base = clean !== "" ? clean : fallback;
+  if (!taken.has(base)) return base;
+  const slash = base.lastIndexOf("/");
+  const dir = slash === -1 ? "" : base.slice(0, slash + 1);
+  const name = base.slice(slash + 1);
+  const ext = /\.(?:m|c)?[jt]s$|\.py$|\.go$/.exec(name)?.[0] ?? fallback.slice(fallback.lastIndexOf("."));
+  const stem = name.slice(0, name.length - ext.length).replace(/\.(?:test|spec)$/, "").replace(/_test$/, "");
+  const suffix = ext === ".go" ? "_cavix_repro_test.go" : ext === ".py" ? "_cavix_repro.py" : `.cavix-repro.test${ext}`;
+  let candidate = `${dir}${ext === ".py" ? "test_" : ""}${stem}${suffix}`;
+  for (let i = 2; taken.has(candidate); i++) candidate = `${dir}${stem}${i}${suffix}`;
+  return candidate;
+}
+
+/**
+ * The file as it would read with the finding's suggestion applied, or null
+ * when there is no suggestion or its lines are not in the file.
+ */
+export function applySuggestion(
+  finding: Finding,
+  files: ReadonlyArray<{ path: string; content: string }>,
+): { path: string; content: string } | null {
+  const suggestion = finding.suggestion?.replace(/\n+$/, "");
+  if (suggestion === undefined || suggestion.trim() === "") return null;
+  const file = files.find((f) => f.path === finding.path);
+  if (!file) return null;
+  const lines = file.content.split("\n");
+  const end = finding.endLine !== undefined && finding.endLine > finding.line ? finding.endLine : finding.line;
+  if (finding.line < 1 || end > lines.length) return null;
+  lines.splice(finding.line - 1, end - finding.line + 1, ...suggestion.split("\n"));
+  return { path: file.path, content: lines.join("\n") };
 }
 
 function step(name: string, c: { cmd: string; args: string[] }, r: { code: number; stdout: string; stderr: string; timedOut: boolean }): StepLog {

@@ -438,7 +438,12 @@ function renderInlineBody(
   // A one-click suggestion replaces exactly the anchored lines. Offered only
   // when those are the lines it was written for: otherwise the button would
   // paste a three-line fix over one line and break the file.
+  // A suggestion the sandbox ran and watched FAIL is not offered as one click.
+  // It is still shown, as a proposed fix, with the result said out loud.
+  const v = f.verification;
+  const refutedFix = v?.status === "VERIFIED" && v.fixSource !== "suggestion" && v.steps.some((s) => s.step === "after-fix");
   const oneClick =
+    !refutedFix &&
     suggestion !== undefined &&
     suggestion.trim() !== "" &&
     (platform === "github" || platform === "gitlab") &&
@@ -462,6 +467,14 @@ function renderInlineBody(
   } else {
     const fix = renderFix(f, text);
     if (fix.length > 0) parts.push("", ...fix);
+    if (fix.length > 0 && refutedFix) {
+      parts.push(
+        "",
+        v?.fixWorks
+          ? "<sub>The sandbox did not confirm this exact change; a corrected version of the file did resolve the reproduction.</sub>"
+          : "<sub>The sandbox applied this change and the reproduction still failed. Treat it as a direction, not a drop-in fix.</sub>",
+      );
+    }
   }
 
   parts.push("", ...agentPrompt(f));
@@ -570,7 +583,8 @@ function stepNote(step: string, v: Verification): string {
       if (!v.reproduced) return "did not reproduce";
       return v.exploit ? "exploit succeeded" : "bug reproduced";
     case "after-fix":
-      return v.fixWorks ? "suggested fix resolves it" : "fix did not resolve it";
+      if (!v.fixWorks) return "fix did not resolve it";
+      return v.fixSource === "generated" ? "a corrected version resolves it" : "suggested fix resolves it";
     case "suite":
       return v.suitePasses ? "existing suite still green" : "existing suite broke";
     default:
@@ -619,6 +633,7 @@ function renderReviewBody(
 ): string {
   const ref = opts.ref;
   const sections = opts.sections ?? ALL_SECTIONS;
+  const platform = opts.platform ?? ref?.platform ?? "github";
   const carried = opts.carried ?? [];
   const resolved = opts.resolved ?? [];
   const actionable = inline.length + outside.length;
@@ -640,7 +655,6 @@ function renderReviewBody(
   } else {
     head.push(`**Actionable comments posted: ${actionable}**`);
     if (carried.length > 0) head.push("", earlier.trim());
-    head.push("", ...overviewTable(inline, outside, ref, sections.inlineFindings ? "below, outside the diff" : "below"));
   }
   if (opts.ledgerKnown === false) {
     head.push(
@@ -695,6 +709,12 @@ function renderReviewBody(
   const impact = renderImpact(opts.impact, opts.reachableFrom ?? [], ref);
   if (impact.length > 0) sectionsOut.push(impact);
 
+  const prompts = allPrompts(inline, outside, nitpicks);
+  if (prompts.length > 0) sectionsOut.push(prompts);
+
+  const fixable = fixCallout(inline, outside, platform);
+  if (fixable.length > 0) sectionsOut.push(fixable);
+
   // Neither the description nor the walkthrough could be written: the summary
   // folds in here rather than vanishing.
   if (opts.includeSummary) {
@@ -710,23 +730,70 @@ function renderReviewBody(
 }
 
 /**
- * Every actionable finding at a glance, worst first: what it is, where, and
- * where its detail lives. A reader sees the whole review before opening a
- * single fold or scrolling through the diff.
+ * Every finding of this review as ONE instruction for an AI coding agent,
+ * grouped by file, so a developer can hand the whole review to their editor in
+ * one paste instead of opening each comment. Each inline comment still carries
+ * its own prompt; this is the review-wide one.
  */
-function overviewTable(inline: Finding[], outside: Finding[], ref: ReviewLinkRef | undefined, below: string): string[] {
-  const rows = [
-    ...inline.map((f) => ({ f, where: "inline comment" })),
-    ...outside.map((f) => ({ f, where: below })),
-  ].sort((a, b) => bySeverity(a.f, b.f));
-  const out = ["| Severity | Finding | Location | Detail |", "| :-- | :-- | :-- | :-- |"];
-  for (const { f, where } of rows.slice(0, 25)) {
-    const proof = isVerified(f) ? " 🔬" : "";
-    out.push(`| ${SEVERITY_BADGE[f.severity]} | ${cell(f.title)}${proof} | ${locationLink(f, ref)} | ${where} |`);
+function allPrompts(inline: Finding[], outside: Finding[], nitpicks: Finding[]): string[] {
+  const groups: Array<[string, Finding[]]> = [
+    ["Inline comments", inline],
+    ["Outside diff range comments", outside],
+    ["Nitpick comments", nitpicks],
+  ];
+  if (groups.every(([, list]) => list.length === 0)) return [];
+  const lines: string[] = [
+    "Verify each finding against the current code and only fix it if it is still there.",
+  ];
+  for (const [label, list] of groups) {
+    if (list.length === 0) continue;
+    lines.push("", `${label}:`);
+    const byPath = new Map<string, Finding[]>();
+    for (const f of [...list].sort((a, b) => a.line - b.line)) byPath.set(f.path, [...(byPath.get(f.path) ?? []), f]);
+    for (const [path, findings] of byPath) {
+      lines.push("", `In ${path}:`);
+      for (const f of findings) {
+        const where = f.endLine && f.endLine > f.line ? `lines ${f.line}-${f.endLine}` : `line ${f.line}`;
+        const what = plain(f.body).replace(/```[\s\S]*?```/g, "").replace(/\s+/g, " ").trim();
+        lines.push(wrap(`- Around ${where}: ${plain(f.title).trim().replace(/[.:;,]+$/, "")}. ${what}`, 100).replace(/\n/g, "\n  "));
+        // The replacement itself, not a pointer to it: an agent handed this
+        // block cannot see the inline comment the suggestion lives in.
+        const fix = f.suggestion?.replace(/\n+$/, "");
+        if (fix && fix.trim() !== "") {
+          lines.push(`  Replace ${f.endLine && f.endLine > f.line ? "those lines" : "that line"} with:`);
+          for (const l of fix.split("\n")) lines.push(`    ${l}`);
+        }
+      }
+    }
   }
-  if (rows.length > 25) out.push(`| | _and ${rows.length - 25} more_ | | |`);
-  if (rows.some(({ f }) => isVerified(f))) out.push("", "<sub>🔬 reproduced by running the code in a sealed sandbox.</sub>");
-  return out;
+  lines.push("", "Keep unrelated behaviour unchanged and update any affected tests.");
+  return [
+    "<details>",
+    "<summary>🤖 Prompt for all review comments with AI agents</summary>",
+    "",
+    "```",
+    ...lines,
+    "```",
+    "",
+    "</details>",
+  ];
+}
+
+/**
+ * How to get the fixes as a pull request, when there are fixes to apply and a
+ * host Cavix can open one on.
+ */
+function fixCallout(inline: Finding[], outside: Finding[], platform: PlatformName): string[] {
+  if (platform !== "github") return [];
+  const fixable = [...inline, ...outside].filter((f) => f.suggestion && f.suggestion.trim() !== "");
+  if (fixable.length === 0) return [];
+  const proven = fixable.filter((f) => f.verification?.fixSource === "suggestion").length;
+  return [
+    "> [!TIP]",
+    `> **Fix with Cavix:** comment \`@cavixcode fix\` and Cavix opens a draft pull request against this branch that applies ${plural(fixable.length, "suggested fix", "suggested fixes")}` +
+      (proven > 0 ? `, ${proven} of them already proven in the sandbox` : "") +
+      ". Nothing is merged without you.",
+  ];
 }
 
 function blockingCallout(opts: PosterOptions): string[] {
@@ -1210,6 +1277,7 @@ export function buildWalkthroughComment(
     "",
     "- <code>@cavixcode review</code> runs a fresh, full review.",
     "- <code>@cavixcode summary</code> rewrites the summary in the description.",
+    "- <code>@cavixcode fix</code> opens a draft pull request that applies the suggested fixes.",
     "- <code>@cavixcode resolve</code> marks every open Cavix finding resolved.",
     "- <code>@cavixcode pause</code> / <code>resume</code> stops or restarts automatic reviews on this pull request.",
     "- <code>@cavixcode</code> followed by any question answers it about this change.",
@@ -1475,6 +1543,6 @@ function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-function plural(n: number, noun: string): string {
-  return `${n} ${noun}${n === 1 ? "" : "s"}`;
+function plural(n: number, noun: string, many?: string): string {
+  return `${n} ${n === 1 ? noun : many ?? `${noun}s`}`;
 }

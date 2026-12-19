@@ -115,6 +115,8 @@ For each finding, read the code window around it (line-numbered from the head co
 - "rejected": the problem does not exist as described. It is already handled, the line does not do what the finding claims, it is about code the pull request did not change, it is a style preference, it depends on behaviour of code that is not shown, or the "secret" is a placeholder or test value.
 - "uncertain": plausible but not provable from what is shown.
 
+A guard only refutes a finding if it actually stops the input the finding names. Trace that input through the guard before deciding: a check that exists but lets the input through is the defect, not a defence. Examples of guards that do NOT hold: a path check using startsWith(root) without a trailing separator ("/data/exports-evil" starts with "/data/exports"); escaping applied after the value was already used; a try/catch around a promise that is returned without await; validation on one branch only.
+
 Also correct the severity if it is inflated (a theoretical issue is not "high"), and fix the line if the finding points a few lines away from the real culprit within the window.
 
 Respond with ONLY this JSON, no prose:

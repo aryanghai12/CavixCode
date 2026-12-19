@@ -30,6 +30,11 @@ export interface VerificationResult {
   testCode?: string;
   /** The fix files that were applied and re-verified (drives the fix-PR agent). */
   appliedFix?: Array<{ path: string; content: string }>;
+  /**
+   * Which fix made the reproduction pass: the suggestion the review posts, or
+   * the generator's own rewrite of the file. Absent when no fix worked.
+   */
+  fixSource?: "suggestion" | "generated";
   logs: StepLog[];
   reason: string;
   costUsd: number;

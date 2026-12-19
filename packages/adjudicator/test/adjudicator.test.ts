@@ -164,3 +164,37 @@ test("no critic is not a failed critic", () => {
   assert.equal(res.findings.length, 1);
   assert.equal(res.dropped.length, 0);
 });
+
+test("one missing await reported by three specialists in three categories is one finding (PR #5)", () => {
+  const at = (agent: string, category: string, title: string, body: string) => ({
+    path: "services/orchestrator/src/report/archive.ts",
+    line: 57,
+    severity: "high" as const,
+    category,
+    title,
+    body,
+    suggestion: "      return await fn();",
+    source: "llm" as const,
+    confidence: 0.9,
+    agent,
+  });
+  const out = adjudicate([
+    at("correctness", "correctness", "Missing await on promise-returning function in try block",
+      "When `fn` returns a promise in `withRetry`, failure rejections are not caught by the synchronous `catch (err)` block because `fn()` is not awaited. Add `await` before `fn()` inside the try block."),
+    at("standards", "maintainability", "Async errors unhandled in synchronous try block",
+      "When `fn` returns a rejected Promise, the synchronous `try/catch` block does not await it and therefore cannot catch the rejection. Add `await` before `fn()` inside the `try` block."),
+    at("concurrency", "concurrency", "Missing await on asynchronous function in retry loop",
+      "When `fn` returns a Promise, calling `return fn()` without `await` inside a synchronous `try...catch` block fails to catch asynchronous rejections. Add `await` before `fn()`."),
+  ]);
+  assert.equal(out.findings.length, 1);
+  assert.notEqual(out.findings[0].category, "maintainability", "a bug is not filed as a refactor suggestion");
+});
+
+test("two different bugs on the same line stay two findings", () => {
+  const base = { path: "a.ts", line: 10, severity: "medium" as const, source: "llm" as const, confidence: 0.9 };
+  const out = adjudicate([
+    { ...base, agent: "correctness", category: "correctness", title: "Off-by-one in loop bound", body: "The loop runs to `<= length`, reading past the end of the array.", suggestion: "for (let i = 0; i < xs.length; i++) {" },
+    { ...base, agent: "security", category: "security", title: "User id interpolated into SQL", body: "`req.query.id` reaches the query string unescaped, so a crafted id runs arbitrary SQL.", suggestion: "db.query(sql, [id]);" },
+  ]);
+  assert.equal(out.findings.length, 2);
+});

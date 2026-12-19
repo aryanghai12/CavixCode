@@ -191,6 +191,18 @@ export function unanchoredComment(refused: readonly InlineComment[]): string {
   return out.join("\n");
 }
 
+/** A fix pull request: whole files at their new content, on a branch of Cavix's. */
+export interface FixPullRequest {
+  branch: string;
+  title: string;
+  body: string;
+  commitMessage: string;
+  files: Array<{ path: string; content: string }>;
+}
+
+/** A fix pull request the host will not let Cavix open, for a reason a person can fix. */
+export class FixPrRefused extends Error {}
+
 /** One of Cavix's own inline comments, as read back off the pull request. */
 export interface OwnInlineComment {
   id: number;
@@ -457,6 +469,15 @@ export interface ReviewPlatform {
    * that disagree about what is open. A host without it keeps the old bodies.
    */
   updateReviewBody?(ref: PullRef, reviewId: number, body: string): Promise<void>;
+  /**
+   * Open (or refresh) a DRAFT pull request that applies `files` on top of this
+   * pull request's head, targeting its branch. What "@cavixcode fix" does.
+   *
+   * Optional: a host without it says so instead. Never merges anything.
+   * Throws `FixPrRefused` for a reason a person can act on (a fork, a missing
+   * permission), with that reason as the message.
+   */
+  openFixPullRequest?(ref: PullRef, req: FixPullRequest): Promise<{ number: number; htmlUrl: string; updated: boolean }>;
   /**
    * Open the Cavix row in the PR's Checks box. Returns 0 when the check could
    * not be created, which is an ordinary outcome rather than an error: check

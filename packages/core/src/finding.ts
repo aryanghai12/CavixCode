@@ -52,6 +52,11 @@ export interface Verification {
   fixWorks?: boolean;
   /** Did the repo's existing suite still pass with the fix applied? */
   suitePasses?: boolean;
+  /**
+   * Which fix the sandbox proved: the finding's own suggestion, or a corrected
+   * version the generator wrote. Absent when no fix was proven.
+   */
+  fixSource?: "suggestion" | "generated";
   /** One human sentence: why this status. */
   reason: string;
   testPath?: string;

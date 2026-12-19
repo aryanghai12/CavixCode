@@ -8,7 +8,8 @@ import {
   type Severity,
 } from "@cavix/core";
 import type { ReviewPlatform, PostedReview, PullMeta, PullRef } from "../github/client.ts";
-import { CHECK_NAME, REVIEW_MARKER, refFromJob, SUPERSEDED_MARKER } from "../github/client.ts";
+import { CHECK_NAME, FixPrRefused, REVIEW_MARKER, refFromJob, SUPERSEDED_MARKER } from "../github/client.ts";
+import { fixPrBody, planFixes } from "./fix.ts";
 import type { Reviewer } from "../reviewer/reviewer.ts";
 import {
   buildCheckOutput,
@@ -105,6 +106,9 @@ class FileCache {
     return this.cache.get(path) ?? null;
   }
 }
+
+/** How many judge-rejected findings one review sends to the sandbox for a second hearing. */
+const MAX_CONTESTED = 4;
 
 /**
  * Keep model findings that point at files in the diff, repairing near misses.
@@ -1038,6 +1042,9 @@ export async function runReview(
   // that is not a secret, the caller that already handles the error.
   let refutedCount = 0;
   let unconfirmedCount = 0;
+  // Findings the judge turned down that are serious enough to deserve the one
+  // opinion that outranks it: running the code. See the verification step.
+  let contested: Array<{ finding: Finding; refuted: boolean }> = [];
   if (result.findings.length > 0) {
     const missing = [...new Set(result.findings.map((f) => f.path))];
     await files.many(missing, MAX_SOURCE_FILES * 2);
@@ -1052,6 +1059,12 @@ export async function runReview(
     result = { ...result, findings: judged.findings, costUsd: result.costUsd + judged.costUsd };
     refutedCount = judged.rejected.length;
     unconfirmedCount = judged.unconfirmed.length;
+    contested = [
+      ...judged.rejected.map((r) => ({ finding: r.finding, refuted: true })),
+      ...judged.unconfirmed.map((u) => ({ finding: u.finding, refuted: false })),
+    ]
+      .filter(({ finding: f }) => f.source === "llm" && (f.category === "security" || SEVERITY_RANK[f.severity] >= SEVERITY_RANK.high))
+      .slice(0, MAX_CONTESTED);
     for (const u of judged.unconfirmed) {
       log.info("finding left out: the judge could not confirm it from the code", {
         ...base,
@@ -1211,7 +1224,7 @@ export async function runReview(
   let suppressedCount = 0;
   let verifyCost = 0;
   const retention = makeRetentionCollector({ logger: log });
-  if (deps.verify && config.verifyFindings && result.findings.length > 0) {
+  if (deps.verify && config.verifyFindings && (result.findings.length > 0 || contested.length > 0)) {
     try {
       // Stage 12 closes on this end too. The same review-config fetch that
       // carried the learned confidence bars into Stage 9 carries, for each
@@ -1231,6 +1244,36 @@ export async function runReview(
       result.findings = outcome.surfaced;
       suppressedCount = outcome.suppressed.length;
       verifyCost = outcome.costUsd;
+
+      // Execution outranks opinion, in both directions. The judge reads a
+      // window of code and can be wrong: on PR #5 it turned down a real path
+      // traversal (a `startsWith` check without a separator) that one test
+      // would have proven. A serious finding it rejected gets that test. Only a
+      // REPRODUCED one comes back; anything less stays dropped, because the
+      // judge's "no" stands unless the code itself contradicts it.
+      if (contested.length > 0) {
+        const second = await deps.verify(
+          contested.map((c) => c.finding),
+          ref,
+          org,
+          retention.onTeardown,
+          config.verifyByCategory,
+        );
+        verifyCost += second.costUsd;
+        const proven = second.surfaced.filter((f) => f.verification?.status === "VERIFIED");
+        for (const f of proven) {
+          const was = contested.find((c) => c.finding.path === f.path && c.finding.title === f.title);
+          if (was?.refuted) refutedCount--;
+          else unconfirmedCount--;
+          log.info("the sandbox reproduced a finding the judge had turned down; posting it with the proof", {
+            ...base,
+            path: f.path,
+            line: f.line,
+            title: f.title,
+          });
+        }
+        result.findings = [...result.findings, ...proven];
+      }
       for (const s of outcome.suppressed) {
         log.info("finding suppressed by verification", {
           ...base,
@@ -1984,6 +2027,63 @@ export function stripCavixBlocks(body: string): string {
  * keeps its history and `reconcile` never re-opens them. Returns how many were
  * closed, so the reply states a number that was measured.
  */
+/**
+ * "@cavixcode fix": apply the open findings' suggestions as one draft pull
+ * request against this pull request's branch. Returns the reply to post.
+ */
+async function openFix(
+  deps: ReviewWorkflowDeps,
+  ref: PullRef,
+  at: { org: string; repo: string; pr: number },
+  log: WorkflowLogger,
+): Promise<string> {
+  const live = await deps.github.getPull(ref);
+  const headSha = live.headSha || ref.headSha;
+  if (!headSha) return "**Cavix could not find this pull request's head commit**, so there is nothing to apply fixes to.";
+  const state = await deps.ledger!.fetch(at);
+  if (!state.known) return "**Cavix could not read its record of this pull request's findings.** Try again in a minute.";
+  const open = openEntries(state.ledger);
+  const withFix = open.filter((e) => e.suggestion);
+  if (withFix.length === 0) {
+    return open.length === 0
+      ? "**Nothing to fix.** Cavix has no open findings on this pull request."
+      : "**Nothing Cavix can apply.** None of the open findings came with a suggested change; their comments describe the fix instead.";
+  }
+  const headRef = { ...ref, headSha };
+  const contents = new Map(
+    (await fetchSources(deps.github, headRef, [...new Set(withFix.map((e) => e.path))], MAX_SOURCE_FILES)).map((f) => [f.path, f.content]),
+  );
+  const plan = planFixes(withFix, (p) => contents.get(p) ?? null, headSha);
+  if (plan.files.length === 0) {
+    const why = [...new Set(plan.skipped.map((s) => s.reason))].join("; ");
+    return `**No fix could be applied.** ${why ? `${why[0].toUpperCase()}${why.slice(1)}.` : ""} Comment \`@cavixcode review\` to review the latest commit, then \`@cavixcode fix\` again.`;
+  }
+  try {
+    const pr = await deps.github.openFixPullRequest!(headRef, {
+      branch: `cavix/fix-pr-${at.pr}`,
+      title: `fix: apply Cavix's suggested fixes for #${at.pr}`,
+      body: fixPrBody(plan, at.pr),
+      commitMessage: [
+        `fix: apply Cavix's suggested fixes for #${at.pr}`,
+        "",
+        ...plan.applied.map((e) => `- ${e.title} (${e.path}:${e.line})`),
+      ].join("\n"),
+      files: plan.files,
+    });
+    log.info("opened a fix pull request", { ...at, fix_pr: pr.number, applied: plan.applied.length, skipped: plan.skipped.length, updated: pr.updated });
+    const proven = plan.applied.filter((e) => e.fixProven).length;
+    return [
+      `**${pr.updated ? "Updated" : "Opened"} draft pull request [#${pr.number}](${pr.htmlUrl})** with ${plan.applied.length === 1 ? "1 fix" : `${plan.applied.length} fixes`} for this branch` +
+        (proven > 0 ? `, ${proven} of them proven in the sandbox.` : "."),
+      plan.skipped.length > 0 ? `\n${plan.skipped.length} could not be applied; the pull request lists them and why.` : "",
+      "\nReview it and merge it into this branch when you are happy. Cavix never merges.",
+    ].join("");
+  } catch (err) {
+    if (err instanceof FixPrRefused) return `**Cavix could not open a fix pull request.** ${err.message}`;
+    throw err;
+  }
+}
+
 async function clearLedger(
   deps: ReviewWorkflowDeps,
   ref: { org: string; repo: string; pr: number },
@@ -2483,6 +2583,9 @@ export function makeReviewHandler(deps: ReviewWorkflowDeps): ReviewHandler {
               clearLedger: () =>
                 clearLedger(deps, { org: org ?? job.org, repo: job.repo, pr: job.pr_number }),
             }
+          : {}),
+        ...(deps.ledger && deps.github.openFixPullRequest
+          ? { openFix: () => openFix(deps, ref, { org: org ?? job.org, repo: job.repo, pr: job.pr_number }, log) }
           : {}),
       });
     } catch (err) {

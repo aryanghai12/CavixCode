@@ -5,6 +5,42 @@ All notable changes to Cavix are recorded here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed: PR #5 got one bug three times and missed two; added `@cavixcode fix`
+
+The demo PR has five planted bugs. The review caught three, each proven in the
+sandbox. But it posted the missing `await` as three separate comments, and it
+missed the path traversal and the CSV quoting bug, both most likely refuted by
+the judge.
+
+- **One defect, one comment.** Adjudication now merges findings at the same spot
+  that carry the identical suggested replacement, or explanations with
+  substantial overlap, whichever specialist or category raised them. A bug now
+  wins over a "refactor suggestion" as the label.
+- **Execution outranks opinion.** A security or high-severity finding the judge
+  rejected, or could not confirm, gets one sandbox run, up to 4 per review. If
+  it reproduces, it is posted with its proof; otherwise it stays dropped. The
+  judge must trace the named input through any guard. A guard that lets the
+  input through (a `startsWith(root)` check without a separator, say) is the
+  defect, not a defence. The security and correctness lanes now check for
+  prefix-based path checks and unquoted delimiter-built output.
+- **The proof is about the fix on the page.** The sandbox now applies the
+  finding's own suggestion first, and falls back to the generator's corrected
+  file only if that fails. The transcript says which one worked. A suggestion
+  the sandbox watched fail is no longer offered as a one-click commit.
+- **A repro never overwrites a real file.** The generator once named its repro
+  after the PR's own test file, which overwrote it.
+- **Review body:** findings posted inline are no longer repeated in a table. A
+  single "🤖 Prompt for all review comments with AI agents" block covers every
+  finding (inline, outside the diff and nitpicks), grouped by file, with each
+  replacement written out.
+- **`@cavixcode fix`.** It opens one draft pull request against the PR's own
+  branch, applying the review's suggested fixes. Only suggestions written for
+  the current head are applied, never two that overlap. The PR lists which fixes
+  were proven in the sandbox and which were skipped, and why. Running it again
+  updates the same PR. Forks and missing permissions get a plain explanation.
+  It needs the GitHub App's **Contents: Read & write** permission; the review
+  body advertises it whenever there are fixes to apply.
+
 ### Fixed: the sandbox leaked the orchestrator's secrets, and rarely got to run
 
 - **Security.** The local sandbox, which production runs, gave untrusted PR

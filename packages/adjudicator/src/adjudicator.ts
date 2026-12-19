@@ -163,10 +163,25 @@ function topicallySimilar(a: Finding, b: Finding): boolean {
   const who = (f: Finding) => f.agent ?? f.source;
   if (who(a) === who(b) && a.source === "llm" && b.source === "llm") return false;
   if (a.ruleId && b.ruleId) return a.ruleId === b.ruleId;
+  // The same replacement for the same lines is the same fix, so the same
+  // defect, however differently two reviewers named and filed it. Three
+  // specialists once reported one missing `await` as three findings in three
+  // categories, each with the identical one-line suggestion.
+  const fixA = normalisedFix(a);
+  if (fixA !== "" && fixA === normalisedFix(b)) return true;
   const titles = jaccard(tokens(a.title), tokens(b.title));
   if (titles >= 0.34) return true;
   if (a.category === b.category && titles >= 0.15) return true;
-  return a.category === b.category && jaccard(tokens(a.body), tokens(b.body)) >= 0.3;
+  // An explanation that overlaps this much, at the same spot, is one defect
+  // whichever lane it was reported from: "correctness" and "concurrency" both
+  // describe a missing await, and the category is the reviewers' taxonomy,
+  // not a property of the bug.
+  return jaccard(tokens(a.body), tokens(b.body)) >= 0.3;
+}
+
+/** A suggestion reduced to what it does: whitespace-insensitive. */
+function normalisedFix(f: Finding): string {
+  return (f.suggestion ?? "").replace(/\s+/g, " ").trim();
 }
 
 // Merge a cluster into one finding: max severity, agreement-boosted confidence,
@@ -206,7 +221,10 @@ function mergeCluster(cluster: Finding[], _votes: number): Finding {
 // Deterministic facts outrank LLM; then higher severity; then higher confidence.
 function rank(f: Finding): number {
   const det = DETERMINISTIC.has(f.source) ? 1000 : 0;
-  return det + SEVERITY_RANK[f.severity] * 10 + f.confidence;
+  // Between equals, the defect lane speaks for the cluster rather than the
+  // maintainability one: a missing await is a bug, not a refactor suggestion.
+  const lane = f.category === "maintainability" || f.category === "standards" ? 0 : 0.5;
+  return det + SEVERITY_RANK[f.severity] * 10 + lane + f.confidence;
 }
 
 function dedupeEvidence(ev: Evidence[]): Evidence[] {

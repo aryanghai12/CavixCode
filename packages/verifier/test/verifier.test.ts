@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Finding } from "@cavix/core";
 import { LocalSandboxBackend, FakeSandboxBackend } from "@cavix/sandbox";
-import { Verifier, FakeTestGenerator, verifyAndFilter, SECURE_SPEC } from "@cavix/verifier";
+import { Verifier, FakeTestGenerator, verifyAndFilter, SECURE_SPEC, reproPath } from "@cavix/verifier";
 
 function finding(p: Partial<Finding>): Finding {
   return { path: "calc.mjs", line: 1, severity: "high", category: "correctness", title: "bug", body: "b", source: "llm", confidence: 0.7, ...p };
@@ -201,4 +201,43 @@ test("surface: a finding not worth a sandbox is kept at ordinary confidence", as
   const nit: Finding = { path: "a.mjs", line: 1, severity: "low", category: "maintainability", title: "t", body: "b", source: "llm", confidence: 0.6 };
   const out = await verifyAndFilter([nit], { org: "acme", files: [] }, verifier);
   assert.equal(out.surfaced.length, 1, "adjudication already applied the confidence bar; this is not a second, hidden one");
+});
+
+// ── what the sandbox checks is what the review offers (PR #5) ───────────────
+
+test("the sandbox proves the finding's own suggestion, and says so", async () => {
+  const verifier = new Verifier({
+    sandbox: new LocalSandboxBackend(),
+    // No generated fix at all: only the suggestion can make the test pass.
+    testGen: new FakeTestGenerator(() => ({ testPath: "calc.repro.test.mjs", testCode: REPRO_TEST, semantics: "test-fails-on-bug" })),
+  });
+  const res = await verifier.verify(
+    finding({ category: "correctness", line: 3, suggestion: "  for (let i = arr.length - n; i < arr.length; i++) out.push(arr[i]);" }),
+    { org: "acme", files: [{ path: "calc.mjs", content: BUGGY }] },
+  );
+  assert.equal(res.status, "VERIFIED");
+  assert.equal(res.fixWorks, true);
+  assert.equal(res.fixSource, "suggestion");
+  assert.match(res.reason, /the suggested fix resolves it/);
+});
+
+test("a suggestion written as prose falls back to the corrected file, and the proof says which", async () => {
+  const verifier = new Verifier({
+    sandbox: new LocalSandboxBackend(),
+    testGen: new FakeTestGenerator(() => ({ testPath: "calc.repro.test.mjs", testCode: REPRO_TEST, fix: { path: "calc.mjs", content: FIXED }, semantics: "test-fails-on-bug" })),
+  });
+  const res = await verifier.verify(finding({ category: "correctness", line: 3, suggestion: "use i < arr.length" }), {
+    org: "acme",
+    files: [{ path: "calc.mjs", content: BUGGY }],
+  });
+  assert.equal(res.fixWorks, true);
+  assert.equal(res.fixSource, "generated");
+  assert.match(res.reason, /a corrected version resolves it/);
+});
+
+test("a repro is never written over a file of the repository", () => {
+  const files = [{ path: "services/x/test/archive.test.ts" }, { path: "services/x/src/archive.ts" }];
+  assert.equal(reproPath("services/x/test/archive.test.ts", files, "case.repro.test.mjs"), "services/x/test/archive.cavix-repro.test.ts");
+  assert.equal(reproPath("services/x/test/new.repro.test.mjs", files, "case.repro.test.mjs"), "services/x/test/new.repro.test.mjs");
+  assert.equal(reproPath("", files, "case.repro.test.mjs"), "case.repro.test.mjs");
 });

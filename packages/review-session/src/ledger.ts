@@ -108,6 +108,15 @@ export interface LedgerEntry {
    * "is THIS still true of the code now?" rather than guessing from digests.
    */
   body?: string;
+  /**
+   * The exact replacement for lines `line`..`endLine`, as last posted. What
+   * "@cavixcode fix" applies, so it is kept only while it still matches the
+   * head it was written against (see `lastSeenSha`).
+   */
+  suggestion?: string;
+  endLine?: number;
+  /** The sandbox ran this exact suggestion and watched it resolve the reproduction. */
+  fixProven?: boolean;
   state: EntryState;
   resolvedAt?: string;
   resolvedSha?: string;
@@ -475,6 +484,7 @@ export function reconcile(input: ReconcileInput): ReconcileResult {
         lastSeenAt: at,
         timesReported: prev.timesReported + 1,
         ...(hit.body ? { body: trimBody(hit.body) } : {}),
+        ...fixStamp(hit),
         fileDigest: digests.get(prev.path) ?? "",
         ...regionStamp(regions.get(prev.path), hit.line),
       };
@@ -627,6 +637,7 @@ export function reconcile(input: ReconcileInput): ReconcileResult {
       lastSeenAt: at,
       timesReported: 1,
       ...(f.body ? { body: trimBody(f.body) } : {}),
+      ...fixStamp(f),
       fileDigest: digests.get(f.path) ?? "",
       ...regionStamp(regions.get(f.path), f.line),
       ...(f.ruleId && f.ruleId.trim() !== "" ? { ruleId: f.ruleId.trim() } : {}),
@@ -662,6 +673,20 @@ export function reconcile(input: ReconcileInput): ReconcileResult {
 function trimBody(body: string): string {
   const t = body.trim();
   return t.length > 800 ? `${t.slice(0, 797)}...` : t;
+}
+
+/**
+ * The fix fields for an entry, from the finding as raised THIS time. Always all
+ * three keys, so a re-raise without a suggestion clears a stale one rather than
+ * leaving a fix written for older code to be applied to newer code.
+ */
+function fixStamp(f: Finding): Pick<LedgerEntry, "suggestion" | "endLine" | "fixProven"> {
+  const suggestion = f.suggestion?.replace(/\n+$/, "");
+  return {
+    suggestion: suggestion && suggestion.trim() !== "" && suggestion.length <= 4000 ? suggestion : undefined,
+    endLine: f.endLine !== undefined && f.endLine > f.line ? f.endLine : undefined,
+    fixProven: f.verification?.fixSource === "suggestion" ? true : undefined,
+  };
 }
 
 function regionStamp(regions: FileRegions | undefined, line: number): Partial<LedgerEntry> {
@@ -817,6 +842,9 @@ export function coerceLedger(value: unknown): PrLedger {
       ...(str(e.renamedFrom) ? { renamedFrom: str(e.renamedFrom) } : {}),
       ...(str(e.body) ? { body: str(e.body) } : {}),
       ...(str(e.ruleId) ? { ruleId: str(e.ruleId) } : {}),
+      ...(str(e.suggestion) ? { suggestion: str(e.suggestion).slice(0, 4000) } : {}),
+      ...(Number.isInteger(e.endLine) && Number(e.endLine) > 0 ? { endLine: Number(e.endLine) } : {}),
+      ...(e.fixProven === true ? { fixProven: true } : {}),
       state,
       ...(str(e.resolvedAt) ? { resolvedAt: str(e.resolvedAt) } : {}),
       ...(str(e.resolvedSha) ? { resolvedSha: str(e.resolvedSha) } : {}),

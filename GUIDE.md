@@ -479,7 +479,7 @@ passes instead of one permanent password. Much safer than a personal login.
 5. **Permissions (Repository):** set each of these:
    | Permission | Access | Why |
    |------------|--------|-----|
-   | Contents | Read | to fetch the code / the change |
+   | Contents | Read (Read & write for `@cavixcode fix`) | to fetch the code / the change; write lets Cavix push a fix branch |
    | Pull requests | Read & write | to post reviews + inline comments |
    | Issues | Read & write | to receive/post PR comments and add the 👀/🚀 reactions (`@cavixcode` commands) |
    | Checks | Read & write | the ✓/✗ Cavix status mark on the PR |
