@@ -51,19 +51,33 @@ class LocalSandboxInstance implements Sandbox {
     return new Promise((resolve) => {
       const child = spawn(cmd, args, {
         cwd: opts.cwd ? this.resolve(opts.cwd) : this.workdir,
-        env: cleanEnv(opts.env),
+        env: cleanEnv(this.workdir, opts.env),
         shell: false,
+        // Its own process group, so a timeout kills everything it started and
+        // not only the top process: a test that forks a server would otherwise
+        // leave it running on the host after the "sandbox" was destroyed.
+        detached: process.platform !== "win32",
       });
       let stdout = "";
       let stderr = "";
       let timedOut = false;
+      const kill = () => {
+        try {
+          if (child.pid !== undefined && process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      };
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill("SIGKILL");
+        kill();
       }, timeoutMs);
 
-      child.stdout?.on("data", (d) => (stdout += d.toString()));
-      child.stderr?.on("data", (d) => (stderr += d.toString()));
+      // Bounded: a test that prints in a loop must not take the orchestrator's
+      // memory with it. The tail is what matters for a transcript anyway.
+      child.stdout?.on("data", (d) => (stdout = capped(stdout + d.toString())));
+      child.stderr?.on("data", (d) => (stderr = capped(stderr + d.toString())));
       child.on("error", (err) => {
         clearTimeout(timer);
         resolve({ code: -1, stdout, stderr: stderr + String(err), timedOut, durationMs: Date.now() - start });
@@ -91,15 +105,35 @@ class LocalSandboxInstance implements Sandbox {
   }
 }
 
-// The sandbox must not leak the host's runtime context into the child. In
-// particular NODE_TEST_CONTEXT / NODE_OPTIONS (set when Cavix itself runs under
-// `node --test`) would make a nested `node --test` in the sandbox misreport its
-// exit code. Strip those so sandboxed processes start from a clean context.
-function cleanEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
-  const env = { ...process.env, ...extra };
-  delete env.NODE_TEST_CONTEXT;
-  delete env.NODE_OPTIONS;
-  return env;
+/** The most output kept per stream. */
+const MAX_OUTPUT = 1_000_000;
+
+function capped(s: string): string {
+  return s.length > MAX_OUTPUT ? s.slice(s.length - MAX_OUTPUT) : s;
+}
+
+/** The only host variables a sandboxed process sees. */
+const PASSED_THROUGH = ["PATH", "LANG", "LC_ALL", "TZ", "SYSTEMROOT", "PATHEXT"];
+
+// The child gets an ALLOWLIST of the host's environment, never a copy of it.
+//
+// It used to be `{ ...process.env }` minus two test-runner variables. This
+// process runs untrusted pull-request code and model-written tests, and in
+// production the orchestrator's environment holds the GitHub App private key,
+// every model API key and the database URL. A one-line test printing
+// `process.env` would have put them in a sandbox transcript, or sent them
+// anywhere this backend's absent egress control let it.
+//
+// HOME and TMPDIR point inside the workdir so tools that write caches do not
+// write to the host's home. NODE_TEST_CONTEXT / NODE_OPTIONS are simply never
+// copied, which also keeps a nested `node --test` from misreporting its exit.
+function cleanEnv(workdir: string, extra?: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of PASSED_THROUGH) if (process.env[k] !== undefined) env[k] = process.env[k];
+  env.HOME = workdir;
+  env.TMPDIR = workdir;
+  env.CI = "true";
+  return { ...env, ...extra };
 }
 
 export class LocalSandboxBackend implements SandboxBackend {

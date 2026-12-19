@@ -5,6 +5,22 @@ All notable changes to Cavix are recorded here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed: the sandbox leaked the orchestrator's secrets, and rarely got to run
+
+- **Security.** The local sandbox, which production runs, gave untrusted PR
+  code and model-written tests a copy of the orchestrator's environment: the
+  GitHub App private key, every model API key and the database URL. It now
+  gets only `PATH`, locale and timezone, with `HOME` and `TMPDIR` set to the
+  sandbox. A timeout kills the whole process group, and captured output is
+  capped at 1 MB per stream.
+- **The repro writer was cut off.** It asks for a test plus a full-file fix as
+  JSON, capped at 1500 output tokens. Most real replies were truncated, failed
+  to parse, and the finding was recorded as "could not write a reproduction"
+  before a sandbox ever started. The cap is now 8192 tokens.
+- **The Docker backend could not run JavaScript.** It defaulted to bare
+  `alpine`, which has no node, and it executed the host's node path inside the
+  container. It now defaults to `node:24-alpine` and runs `node`.
+
 ### Fixed: a 110-day CI build, posted as the PR's only "actionable" finding
 
 After the fix below, PR #3 was reviewed again. The stale secret was withdrawn

@@ -41,7 +41,11 @@ Respond ONLY with JSON: {"testCode":"...","testPath":"...","fix":{"path":"...","
 
     const { response, cost } = await this.gateway.complete(ctx.org, {
       model: this.model,
-      maxTokens: 1500,
+      // A test AND a full-file fix, as JSON. 1500 tokens cut almost every real
+      // reply off mid-string, the JSON failed to parse, and the finding was
+      // recorded as "could not write a reproduction": the sandbox never ran.
+      // 8192 is the largest budget every supported model accepts.
+      maxTokens: 8192,
       temperature: 0,
       system,
       messages: [{ role: "user", content: user }],

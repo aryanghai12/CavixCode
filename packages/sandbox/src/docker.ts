@@ -135,7 +135,10 @@ class DockerSandboxInstance implements Sandbox {
     // the repo's own test command somewhere else in the container, and its exit
     // code is what the review reports as a proof.
     const wd = opts.cwd ? containerPath(this.workdir, opts.cwd) : this.workdir;
-    return runDocker(["exec", "-w", wd, ...envArgs, this.id, cmd, ...args], {
+    // Setups name the host's own node binary (`process.execPath`), which is a
+    // path that does not exist inside the container. Inside it, it is `node`.
+    const bin = cmd === process.execPath ? "node" : cmd;
+    return runDocker(["exec", "-w", wd, ...envArgs, this.id, bin, ...args], {
       timeoutMs: opts.timeoutMs ?? this.defaultTimeout,
     });
   }
@@ -158,7 +161,10 @@ export class DockerSandboxBackend implements SandboxBackend {
   async provision(spec: SandboxSpec): Promise<Sandbox> {
     const limits = { ...DEFAULT_LIMITS, ...spec.limits };
     const id = `cavix-${randomUUID().slice(0, 12)}`;
-    const image = spec.image ?? "alpine:3.20";
+    // Node, because the verifier's JavaScript setup runs `node --test`, and a
+    // bare alpine image has no node at all: every JavaScript verification on
+    // this backend failed with "executable not found".
+    const image = spec.image ?? "node:24-alpine";
     const args = [
       "run", "-d", "--rm", "--name", id,
       ...dockerNetworkArgs(spec.network, this.warn),
