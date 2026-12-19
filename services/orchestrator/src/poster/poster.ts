@@ -164,6 +164,11 @@ export interface PosterOptions {
   refutedCount?: number;
   /** Findings the grounding judge could not confirm from the code and Cavix did not post. */
   unconfirmedCount?: number;
+  /**
+   * Default-branch CI trends. Context for the reader, never a finding: not
+   * counted, not inline, not in the check, never blocking.
+   */
+  ciTrends?: Finding[];
   preMerge?: PreMergeResult;
   requestChanges?: boolean;
   sections?: ReviewSections;
@@ -684,6 +689,9 @@ function renderReviewBody(
 
   if (nitpicks.length > 0) sectionsOut.push(renderFindingGroup("🧹 Nitpick comments", nitpicks, ref, sections, text, false));
 
+  const trends = renderCiTrends(opts.ciTrends ?? []);
+  if (trends.length > 0) sectionsOut.push(trends);
+
   const impact = renderImpact(opts.impact, opts.reachableFrom ?? [], ref);
   if (impact.length > 0) sectionsOut.push(impact);
 
@@ -862,6 +870,20 @@ function renderPreMerge(pm: PreMergeResult | undefined, blocking: boolean): stri
     "",
     "</blockquote></details>",
   );
+  return out;
+}
+
+/** CI trends, folded and plainly labelled as being about the pipeline, not this change. */
+function renderCiTrends(trends: Finding[]): string[] {
+  if (trends.length === 0) return [];
+  const out: string[] = [
+    "<details>",
+    `<summary>📊 CI pipeline trends (${trends.length})</summary><blockquote>`,
+    "",
+    "<sub>About the default branch's pipeline, not this pull request. Not counted as review comments.</sub>",
+  ];
+  for (const t of trends) out.push("", `**${cell(t.title)}.**`, "", plain(t.body).trim());
+  out.push("", "</blockquote></details>");
   return out;
 }
 

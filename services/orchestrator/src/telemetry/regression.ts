@@ -1,7 +1,7 @@
 import type { Finding } from "@cavix/core";
 import { InMemoryTelemetryStore, type BuildTrend } from "@cavix/telemetry";
 import type { PullRef } from "../github/client.ts";
-import type { CiStore } from "./ingest.ts";
+import { plausible, type CiStore } from "./ingest.ts";
 
 // Stage 6, half two: warning before merge that a pipeline is degrading.
 //
@@ -47,7 +47,9 @@ export function makeRegressionStep(opts: RegressionOptions): RegressionStep {
   return async ({ org, ref }) => {
     const repo = `${ref.owner}/${ref.repo}`;
     const { runs } = await opts.store.load(org);
-    const mine = runs.filter((r) => r.repo === repo);
+    // Implausible durations are timestamp artefacts, not builds, and history
+    // stored before they were filtered still holds them. See ingest.ts.
+    const mine = runs.filter((r) => r.repo === repo && plausible(r.durationMs));
     if (mine.length === 0) return { findings: [], runsAnalysed: 0, workflows: 0 };
 
     const store = new InMemoryTelemetryStore();
@@ -104,11 +106,9 @@ function slowdownFinding(t: BuildTrend): Finding {
         `**${duration(baseline)}** across the ${t.baselineRuns} before them. That is ` +
         `${duration(recent - baseline)} added to every run.`,
       "",
-      `This is not a claim about this pull request. The measurement is on the default branch, over runs that ` +
-        `finished before this branch existed. It is here because you are already looking at this pipeline, and ` +
-        `because a slowdown that nobody attributes to anything is one nobody ever fixes.`,
+      `This is not a claim about this pull request. It is measured on the default branch, not on this change.`,
       "",
-      `<sub>Measured from completed GitHub Actions runs. Cancelled and timed-out runs are excluded: both are ` +
+      `<sub>Measured from completed CI runs. Cancelled and timed-out runs are excluded: both are ` +
         `fast or slow for reasons that have nothing to do with the code.</sub>`,
     ].join("\n"),
     source: "telemetry",
@@ -130,7 +130,7 @@ function unreliableFinding(t: BuildTrend): Finding {
         `succeed. A pipeline that fails this often stops being a signal: people learn to re-run it, and a real ` +
         `failure gets re-run with the rest.`,
       "",
-      `<sub>Measured from completed GitHub Actions runs on the default branch.</sub>`,
+      `<sub>Measured from completed CI runs on the default branch.</sub>`,
     ].join("\n"),
     source: "telemetry",
     confidence: 0.9,

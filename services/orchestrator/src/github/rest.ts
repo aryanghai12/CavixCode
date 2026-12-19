@@ -17,6 +17,7 @@ import {
   type ReactionContent,
   type ReviewSubmission,
   type WorkflowRun,
+  MAX_PLAUSIBLE_RUN_MS,
 } from "./client.ts";
 
 /**
@@ -298,6 +299,7 @@ export class RestGitHubClient implements ReviewPlatform {
     if (!res.ok) return [];
     const data = (await res.json()) as {
       workflow_runs?: Array<{
+        id?: number;
         name?: string;
         head_sha?: string;
         head_branch?: string;
@@ -307,20 +309,44 @@ export class RestGitHubClient implements ReviewPlatform {
       }>;
     };
     const out: WorkflowRun[] = [];
+    let lookups = 0;
     for (const r of data.workflow_runs ?? []) {
       const start = Date.parse(r.run_started_at ?? "");
-      const end = Date.parse(r.updated_at ?? "");
-      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+      if (!Number.isFinite(start)) continue;
+      // A run object has no finish time. `updated_at` is one only while nothing
+      // has touched the run since it finished; retention expiring its logs a few
+      // months later moves it, and the run then appears to have lasted months.
+      // When it is implausible, ask the run's jobs when they actually completed.
+      let end = Date.parse(r.updated_at ?? "");
+      if (!Number.isFinite(end) || end - start > MAX_PLAUSIBLE_RUN_MS) {
+        end = NaN;
+        if (r.id !== undefined && lookups < MAX_JOB_LOOKUPS) {
+          lookups++;
+          end = await this.runCompletedAt(ref, r.id).catch(() => NaN);
+        }
+      }
+      if (!Number.isFinite(end) || end <= start || end - start > MAX_PLAUSIBLE_RUN_MS) continue;
       out.push({
         workflow: r.name ?? "workflow",
         commit: r.head_sha ?? "",
         branch: r.head_branch ?? branch,
         durationMs: end - start,
         conclusion: r.conclusion ?? "unknown",
-        at: r.updated_at ?? new Date(end).toISOString(),
+        at: new Date(end).toISOString(),
+        ...(r.id !== undefined ? { id: String(r.id) } : {}),
       });
     }
     return out;
+  }
+
+  /** When the last job of a run completed, or NaN when GitHub does not say. */
+  private async runCompletedAt(ref: PullRef, runId: number): Promise<number> {
+    const url = `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/actions/runs/${runId}/jobs?per_page=100`;
+    const res = await this.fetchImpl(url, { headers: await this.headers(ref, "application/vnd.github+json") });
+    if (!res.ok) return NaN;
+    const data = (await res.json()) as { jobs?: Array<{ completed_at?: string | null }> };
+    const ends = (data.jobs ?? []).map((j) => Date.parse(j.completed_at ?? "")).filter(Number.isFinite);
+    return ends.length > 0 ? Math.max(...ends) : NaN;
   }
 
   async listOwnReviews(ref: PullRef): Promise<OwnReview[]> {
@@ -621,6 +647,13 @@ export function webRootFrom(apiBaseUrl: string): string {
     return "";
   }
 }
+
+/**
+ * Job lookups one history fetch may spend on runs whose `updated_at` cannot be
+ * trusted. Bounded because the first fetch of an old repository can be all of
+ * them; later fetches only see new runs, which never need one.
+ */
+const MAX_JOB_LOOKUPS = 30;
 
 /** GitHub caps a check-run title at 255 characters and a summary at 65535. */
 const MAX_CHECK_TITLE = 255;

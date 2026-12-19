@@ -60,7 +60,7 @@ import {
   type LedgerEntry,
 } from "@cavix/review-session";
 import type { LedgerClient } from "../report/ledger.ts";
-import { refutedEntries, rescannableRule, staleScannerEntries } from "./withdraw.ts";
+import { isTelemetryEntry, refutedEntries, rescannableRule, staleScannerEntries } from "./withdraw.ts";
 import type { RunClient } from "../report/runs.ts";
 import { makeRetentionCollector } from "../verify/retention.ts";
 import type { DeepReviewResult, DeepReviewStep } from "../pipeline/deepReview.ts";
@@ -1133,13 +1133,17 @@ export async function runReview(
   // build from four minutes to nine, which nobody notices for a month and
   // nobody can then attribute to anything.
   let ciRunsAnalysed = 0;
+  let ciTrends: Finding[] = [];
   if (deps.regression) {
     try {
       const ci = await deps.regression({ org, ref });
       ciRunsAnalysed = ci.runsAnalysed;
-      // Appended, not prepended: a pipeline trend is context for the reviewer,
-      // never more urgent than a defect in the code they are reading.
-      if (ci.findings.length > 0) result.findings = [...result.findings, ...ci.findings];
+      // Context, NOT findings. A default-branch trend says nothing about this
+      // change: it is not on a line of it, nobody can fix it in this pull
+      // request, and it must not count as an actionable comment, sit in the
+      // ledger, appear in the check title or hold a merge. It used to do all
+      // four, as "Actionable comments posted: 1" on a file the PR never touched.
+      ciTrends = ci.findings;
     } catch (err) {
       metrics.stageFailed("ci_telemetry");
       log.error("CI telemetry could not be read; reviewing without it", {
@@ -1337,7 +1341,14 @@ export async function runReview(
       // judge. Without this a false positive an older version raised is carried
       // forever in a file nobody edits, and it holds the merge. See withdraw.ts.
       const withdrawn = new Set<string>();
-      const unraised = openEntries(state.ledger).filter((e) => !raisedNow.has(e.fingerprint));
+      const silent = new Set<string>();
+      for (const e of openEntries(state.ledger)) {
+        if (isTelemetryEntry(e)) {
+          withdrawn.add(e.fingerprint);
+          silent.add(e.fingerprint);
+        }
+      }
+      const unraised = openEntries(state.ledger).filter((e) => !raisedNow.has(e.fingerprint) && !silent.has(e.fingerprint));
       if (unraised.length > 0) {
         try {
           await files.many([...new Set(unraised.map((e) => e.path))], MAX_SOURCE_FILES * 2);
@@ -1387,7 +1398,9 @@ export async function runReview(
         ...(state.ledger.lastBaseSha ? { priorBaseSha: state.ledger.lastBaseSha } : {}),
       });
       carried = folded.carried;
-      resolvedNow = folded.resolved;
+      // A CI trend that was wrongly recorded as a finding is cleared without a
+      // word: telling the reader it was "resolved" would repeat the mistake.
+      resolvedNow = folded.resolved.filter((e) => !silent.has(e.fingerprint));
       historyRewritten = folded.historyRewritten;
       // "What changed since I last looked" is the reader's real question on any
       // pull request past its first review, and answering it used to mean
@@ -1621,6 +1634,7 @@ export async function runReview(
     includeSummary: !descriptionUpdated && !walkthroughPosted && summaryHasContent,
     refutedCount,
     ...(unconfirmedCount > 0 ? { unconfirmedCount } : {}),
+    ...(ciTrends.length > 0 ? { ciTrends } : {}),
     ...(filtered.dropped.length > 0 ? { excludedFiles: filtered.dropped } : {}),
     ...(walkthroughUrl ? { walkthroughUrl } : {}),
     suppressedCount,

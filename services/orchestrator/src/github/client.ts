@@ -241,7 +241,20 @@ export interface WorkflowRun {
   conclusion: string;
   /** When the run finished, ISO 8601. */
   at: string;
+  /** The host's own id for the run, when it has one. The stable dedupe key. */
+  id?: string;
 }
+
+/**
+ * The longest a CI run can plausibly take.
+ *
+ * Anything longer is a timestamp problem, not a build. GitHub's `updated_at`
+ * moves whenever a run is touched after it finished (logs or artifacts expiring
+ * after retention, a re-run, a label), so a one-minute run from July read as
+ * having taken 110 days, and a trend built on that told a pull request its
+ * pipeline was "83% slower" at 159184 minutes a run.
+ */
+export const MAX_PLAUSIBLE_RUN_MS = 24 * 60 * 60 * 1000;
 
 /**
  * The reaction emojis GitHub accepts. Cavix uses them as the fast, unmistakable

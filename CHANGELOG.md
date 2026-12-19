@@ -5,6 +5,35 @@ All notable changes to Cavix are recorded here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed: a 110-day CI build, posted as the PR's only "actionable" finding
+
+After the fix below, PR #3 was reviewed again. The stale secret was withdrawn
+and the code got a clean bill, which was correct. The review still said
+"Actionable comments posted: 1". That finding was a CI trend on
+`.github/workflows/ci.yml`, a file the PR never touched, claiming the pipeline
+averaged 159184 minutes a run.
+
+- **The durations were wrong.** A GitHub run's duration was taken as
+  `updated_at - run_started_at`. `updated_at` moves whenever a run is touched
+  later, and expiring logs moved it months after the fact, so one-minute runs
+  from July read as 110-day builds. A run whose `updated_at` is implausible now
+  gets its finish time from its jobs. A duration over 24h is never stored and
+  never trended.
+- **Runs were stored several times.** Runs were deduplicated on that same
+  moving timestamp, so each bump stored them again: the review analysed "99 CI
+  runs" of 52. Runs are now keyed by their GitHub id. A refresh drops stored
+  rows with implausible durations, and replaces id-less rows for runs it has
+  just re-measured.
+- **A trend is not a finding.** CI trends are measured on the default branch and
+  say nothing about the change, so they are no longer findings. They render in a
+  collapsed "📊 CI pipeline trends" section. They are never counted, inline, in
+  the check title or in the ledger, and they never block a merge. CI-trend
+  entries already in a ledger are cleared without being reported as
+  "resolved". Their titles carried a percentage, so every review minted a new
+  entry and carried the old one.
+- The trend text no longer claims the runs "finished before this branch
+  existed".
+
 ### Fixed: a stale false positive held PR #3, inline comments almost never posted
 
 The review Cavix posted on PR #3 on 2026-12-18 had found nothing new, which was

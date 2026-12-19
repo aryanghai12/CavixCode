@@ -114,16 +114,16 @@ test("a pipeline that has been getting slower is called out, with the numbers", 
 });
 
 test("the warning says plainly that it is not blaming this pull request", async () => {
-  // It cannot: the trend is measured on the default branch, over runs that
-  // finished before this branch existed. Claiming causation from that data would
-  // be the kind of confident wrongness this product is built to avoid.
+  // It cannot: the trend is measured on the default branch, not on this change.
+  // Claiming causation from that data would be the kind of confident wrongness
+  // this product is built to avoid.
   const store = memoryStore();
   const old = Date.now() - 40 * 86_400_000;
   await store.save("acme", "acme/api", [...runs(12, 200_000, { from: old }), ...runs(10, 400_000, { from: old + 20 * 3600_000 })]);
 
   const [f] = (await makeRegressionStep({ store })({ org: "acme", ref })).findings;
   assert.match(f.body, /not a claim about this pull request/);
-  assert.match(f.body, /before this branch existed/);
+  assert.match(f.body, /measured on the default branch/);
 });
 
 test("a steady pipeline produces nothing", async () => {
@@ -187,18 +187,40 @@ test("no history at all is silence, not an error", async () => {
 
 // ── the review path ──────────────────────────────────────────────────────────
 
-test("the warning reaches the pull request, and the Scope module", async () => {
+test("the warning reaches the pull request as context, never as a review comment", async () => {
   const store = memoryStore();
   const old = Date.now() - 40 * 86_400_000;
   await store.save("acme", "acme/api", [...runs(12, 200_000, { from: old }), ...runs(10, 400_000, { from: old + 20 * 3600_000 })]);
   const { github, reviewer } = wire();
 
-  await runReview(job(), { github, reviewer, regression: makeRegressionStep({ store }) });
+  const outcome = await runReview(job(), { github, reviewer, regression: makeRegressionStep({ store }) });
 
   const r = github.lastReview()!;
-  const body = [r.body, ...r.comments.map((c) => c.body)].join("\n");
-  assert.match(body, /CI pipeline "ci" is 100% slower/);
+  assert.match(r.body, /<summary>📊 CI pipeline trends \(1\)<\/summary>/);
+  assert.match(r.body, /CI pipeline "ci" is 100% slower/);
   assert.match(r.body, /22 CI runs for build-time trends/);
+  // Not about this change, so not a finding: not counted, not inline, not in
+  // the check title, not in the ledger.
+  assert.equal(outcome.findingCount, 0);
+  assert.equal(r.comments.length, 0);
+  assert.match(r.body, /No actionable comments were generated/);
+  assert.doesNotMatch(r.body, /Actionable comments posted|Outside diff range/);
+  assert.equal(github.lastCheckRun()?.title, "Review complete. No actionable issues");
+});
+
+test("timestamp artefacts never become a trend", async () => {
+  // PR #3: one-minute runs whose `updated_at` moved months later when their
+  // logs expired were stored as 110-day builds, and the review reported the
+  // pipeline "83% slower" at 159184 minutes a run.
+  const store = memoryStore();
+  const old = Date.now() - 40 * 86_400_000;
+  await store.save("acme", "acme/api", [
+    ...runs(12, 55_000, { from: old }),
+    ...runs(10, 176_000 * 60_000, { from: old + 20 * 3600_000 }),
+  ]);
+  const out = await makeRegressionStep({ store })({ org: "acme", ref });
+  assert.equal(out.findings.length, 0);
+  assert.equal(out.runsAnalysed, 12, "the impossible runs are not counted at all");
 });
 
 test("a failing telemetry read costs the section, never the review", async () => {
@@ -250,6 +272,22 @@ test("a second pull does not double-count the runs it already has", async () => 
   const second = await makeCiIngestStep({ github, store, staleMs: 0 })(ref, "acme", "main");
 
   assert.equal(second!.runsStored, 20, "still twenty, not forty");
+});
+
+test("a refresh purges stored timestamp artefacts and the duplicates they caused", async () => {
+  const store = memoryStore();
+  // As stored before the fix: the same runs, once with a real duration and once
+  // again after their `updated_at` moved, neither carrying a run id.
+  await store.save("acme", "acme/api", [
+    ...ghRuns(5).map((r) => ({ repo: "acme/api", ...r })),
+    ...ghRuns(5).map((r) => ({ repo: "acme/api", ...r, durationMs: 120 * 86_400_000, at: new Date().toISOString() })),
+  ]);
+  const fetched = ghRuns(5).map((r, i) => ({ ...r, id: String(100 + i) }));
+  const { github } = wire(fetched);
+  const result = await makeCiIngestStep({ github, store, staleMs: 0 })(ref, "acme", "main");
+  assert.equal(result!.runsStored, 5, "one row per real run");
+  const { runs: stored } = await store.load("acme");
+  assert.ok(stored.every((r) => r.id !== undefined && r.durationMs === 200_000));
 });
 
 test("fresh history is not re-fetched", async () => {

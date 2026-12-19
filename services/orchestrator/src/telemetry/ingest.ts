@@ -1,5 +1,5 @@
 import type { BuildRun } from "@cavix/telemetry";
-import type { ReviewPlatform, PullRef } from "../github/client.ts";
+import { MAX_PLAUSIBLE_RUN_MS, type ReviewPlatform, type PullRef } from "../github/client.ts";
 
 // Stage 6, half one: getting CI history in.
 //
@@ -66,13 +66,26 @@ export function makeCiIngestStep(opts: CiIngestOptions): CiIngestStep {
       return null;
     }
 
-    const existing = stored.runs.filter((r) => r.repo === repo);
-    // Merge on (workflow, commit, finish time): a refresh overlaps the previous
-    // one by design, and appending blind would count the same run five times and
-    // then report a trend built out of duplicates.
+    // What was stored before is cleaned on the way through. Rows written before
+    // run ids were recorded carried `updated_at` as their finish time, so one run
+    // was stored again every time GitHub touched it, and many of them carry a
+    // duration of months. A row with an implausible duration is dropped, and an
+    // id-less row for a run this fetch has just measured properly is replaced.
+    const refetched = new Set(runs.filter((r) => r.id).map((r) => `${r.workflow}|${r.commit}`));
+    const existing = stored.runs.filter(
+      (r) =>
+        r.repo === repo &&
+        plausible(r.durationMs) &&
+        !(r.id === undefined && refetched.has(`${r.workflow ?? ""}|${r.commit}`)),
+    );
+    // Merge on the run id where there is one, and on (workflow, commit, finish
+    // time) otherwise: a refresh overlaps the previous one by design, and
+    // appending blind would count the same run five times and then report a
+    // trend built out of duplicates.
     const seen = new Set(existing.map(keyOf));
     const fresh: BuildRun[] = [];
     for (const r of runs) {
+      if (!plausible(r.durationMs)) continue;
       const row: BuildRun = {
         repo,
         workflow: r.workflow,
@@ -81,6 +94,7 @@ export function makeCiIngestStep(opts: CiIngestOptions): CiIngestStep {
         conclusion: r.conclusion,
         branch: r.branch,
         at: r.at,
+        ...(r.id ? { id: r.id } : {}),
       };
       if (seen.has(keyOf(row))) continue;
       seen.add(keyOf(row));
@@ -102,5 +116,10 @@ export function makeCiIngestStep(opts: CiIngestOptions): CiIngestStep {
 }
 
 function keyOf(r: BuildRun): string {
-  return `${r.workflow ?? ""}|${r.commit}|${r.at}`;
+  return r.id ? `id:${r.id}` : `${r.workflow ?? ""}|${r.commit}|${r.at}`;
+}
+
+/** A duration a real CI run can have. See `MAX_PLAUSIBLE_RUN_MS`. */
+export function plausible(durationMs: number): boolean {
+  return Number.isFinite(durationMs) && durationMs > 0 && durationMs <= MAX_PLAUSIBLE_RUN_MS;
 }

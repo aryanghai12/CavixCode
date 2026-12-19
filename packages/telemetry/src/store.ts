@@ -33,6 +33,8 @@ export interface BuildRun {
   /** "success" | "failure" | "cancelled" | "timed_out". */
   conclusion?: string;
   branch?: string;
+  /** The host's id for the run, when it has one: the key that never moves. */
+  id?: string;
 }
 
 /**

@@ -200,3 +200,28 @@ test("getPull carries the author's description back for splicing", async () => {
   const meta = await gh.getPull(REF);
   assert.equal(meta.body, "Fixes #1.");
 });
+
+test("a CI run's duration comes from when it finished, not from when GitHub last touched it", async () => {
+  // The real shape on this repository: a one-minute run from August whose
+  // `updated_at` moved to December when its logs expired. It used to be read
+  // as a 176000-minute build.
+  const { gh, calls } = client((c) =>
+    c.url.includes("/actions/runs/2/jobs")
+      ? ok({ jobs: [{ completed_at: "2026-08-14T17:24:40Z" }, { completed_at: "2026-08-14T17:25:02Z" }] })
+      : ok({
+          workflow_runs: [
+            { id: 1, name: "ci", head_sha: "a", conclusion: "success", run_started_at: "2026-12-19T19:06:17Z", updated_at: "2026-12-19T19:07:11Z" },
+            { id: 2, name: "ci", head_sha: "b", conclusion: "success", run_started_at: "2026-08-14T17:24:05Z", updated_at: "2026-12-15T05:10:07Z" },
+          ],
+        }),
+  );
+  const runs = await gh.listWorkflowRuns(REF, "main");
+  assert.deepEqual(
+    runs.map((r) => [r.id, r.durationMs, r.at]),
+    [
+      ["1", 54_000, "2026-12-19T19:07:11.000Z"],
+      ["2", 57_000, "2026-08-14T17:25:02.000Z"],
+    ],
+  );
+  assert.equal(calls.filter((c) => c.url.includes("/jobs")).length, 1, "only the untrustworthy run costs a lookup");
+});

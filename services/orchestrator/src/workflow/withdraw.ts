@@ -35,6 +35,21 @@ const NEVER_WITHDRAWN = /^(?:policy|cross-repo)\//;
 /** How many model-raised carried findings one review re-judges. One judge batch. */
 const MAX_REJUDGED = 15;
 
+/** The titles CI telemetry gave its warnings, before they stopped being findings. */
+const TELEMETRY_TITLE = /^CI pipeline ".+" (?:is \d+% slower than it was|failed \d+% of its recent runs)$/;
+
+/**
+ * Was this entry a CI trend rather than a finding?
+ *
+ * Default-branch CI trends used to be posted as findings and written into the
+ * ledger. They are not about the pull request, and their titles carry a
+ * percentage that changes every review, so each review minted a fresh entry
+ * and carried the last one forever. They are withdrawn without being shown.
+ */
+export function isTelemetryEntry(e: LedgerEntry): boolean {
+  return (e.ruleId ?? "").startsWith("telemetry/") || TELEMETRY_TITLE.test(e.title);
+}
+
 /** The in-process rule that raised an entry, or null when it was not one. */
 export function rescannableRule(e: LedgerEntry): string | null {
   const id = e.ruleId?.trim();

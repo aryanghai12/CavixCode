@@ -186,3 +186,26 @@ test("reconcile: a withdrawn entry resolves even when its file is byte-identical
   const kept = reconcile({ prior: { ...EMPTY_LEDGER, entries: [entry] }, findings: [], diff: DIFF, headSha: "b1420e2" });
   assert.equal(kept.carried.length, 1, "without a withdrawal the digest rule still carries it");
 });
+
+test("a CI trend wrongly stored as a finding is cleared without being called resolved", async () => {
+  // The review after the fix above stored "CI pipeline "ci" is 83% slower" as
+  // an open finding. Its title changes with the percentage, so every review
+  // would mint another and carry the last.
+  const trend: LedgerEntry = {
+    ...staleSecret(),
+    fingerprint: "c1c1c1c1c1c1c1c1",
+    path: ".github/workflows/ci.yml",
+    line: 1,
+    severity: "medium",
+    category: "performance",
+    title: 'CI pipeline "ci" is 83% slower than it was',
+    body: "The last 10 runs of ci averaged 159184m 10s.",
+    fileDigest: "",
+  };
+  const ledger = memoryLedger({ ...EMPTY_LEDGER, entries: [trend], reviewsUsed: 4, lastHeadSha: "b1420e2", lastBaseSha: "base" });
+  const github = new FakeGitHubClient({ diff: DIFF, headSha: "b1420e2", files: { [PATH]: DEMO } });
+  const out = await runReview(job("b1420e2"), { github, reviewer: reviewer(), ledger });
+  assert.equal(out.carriedCount, 0);
+  assert.equal(ledger.state.entries[0].state, "resolved");
+  assert.doesNotMatch(github.lastReview()!.body, /83% slower|Resolved since/);
+});
