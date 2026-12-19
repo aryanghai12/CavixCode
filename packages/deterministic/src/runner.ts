@@ -98,17 +98,37 @@ function dedupe(findings: Finding[]): Finding[] {
   return out;
 }
 
+/**
+ * How long one external tool may run. A linter that hangs (a lock file, a
+ * prompt waiting on stdin, a network fetch) used to hold the whole review
+ * open forever, because nothing above this ever gave up on it.
+ */
+const TOOL_TIMEOUT_MS = 120_000;
+
 function defaultSpawn(spec: ToolSpec, dir: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    import("node:child_process").then(({ spawn }) => {
-      const p = spawn(spec.bin, spec.args(dir), { cwd: dir });
-      let out = "";
-      let err = "";
-      p.stdout.on("data", (d) => (out += d));
-      p.stderr.on("data", (d) => (err += d));
-      p.on("error", reject);
-      // Many linters exit non-zero when they find issues; rely on parseable output.
-      p.on("close", () => (out.trim() ? resolve(out) : reject(new Error(err || "no output"))));
-    });
+    import("node:child_process")
+      .then(({ spawn }) => {
+        const p = spawn(spec.bin, spec.args(dir), { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+        let out = "";
+        let err = "";
+        const timer = setTimeout(() => {
+          p.kill("SIGKILL");
+          reject(new Error(`${spec.id} timed out after ${TOOL_TIMEOUT_MS / 1000}s`));
+        }, TOOL_TIMEOUT_MS);
+        p.stdout.on("data", (d) => (out += d));
+        p.stderr.on("data", (d) => (err += d));
+        p.on("error", (e) => {
+          clearTimeout(timer);
+          reject(e);
+        });
+        // Many linters exit non-zero when they find issues; rely on parseable output.
+        p.on("close", () => {
+          clearTimeout(timer);
+          if (out.trim()) resolve(out);
+          else reject(new Error(err || "no output"));
+        });
+      })
+      .catch(reject);
   });
 }

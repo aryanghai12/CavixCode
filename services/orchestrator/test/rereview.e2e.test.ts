@@ -170,6 +170,14 @@ test("re-review: a finding stays open until the code says it is fixed, then reso
 
   // One walkthrough comment, edited in place, never stacked.
   assert.equal(github.comments.filter((c) => c.includes("cavix:walkthrough")).length, 1);
+
+  // One current review. The two before it are collapsed to a pointer, so the
+  // pull request does not show three reviews that disagree about what is open.
+  const [first, second, third] = github.submissions.map((s) => s.review.body);
+  assert.match(first, /_Superseded by \[a newer Cavix review\]/);
+  assert.match(second, /_Superseded by \[a newer Cavix review\]/);
+  assert.doesNotMatch(third, /Superseded/);
+  assert.match(first, /<!-- cavix:review -->/, "still recognisably Cavix's, so the commit it reviewed is still known");
 });
 
 test("re-review: a reworded re-report is not posted again as a new comment", async () => {
@@ -226,10 +234,42 @@ test("the judge removes what it refutes against the code, and the review says ho
   const out = await runReview(job("h1"), { github, reviewer: new Reviewer({ gateway }) });
 
   const all = [github.lastReview()!.body, ...github.lastReview()!.comments.map((c) => c.body)].join("\n");
-  assert.equal(out.findingCount, 2);
+  assert.equal(out.findingCount, 1);
   assert.doesNotMatch(all, /order\.total may be undefined/, "refuted findings never reach the pull request");
-  assert.match(all, /_⚠️ Potential issue_ \| _🟡 Minor_\n\n\*\*Charge result is ignored\.\*\*/, "an unproven finding cannot pose as critical");
+  assert.doesNotMatch(all, /Charge result is ignored/, "nor do findings the code could not confirm");
   assert.match(github.lastReview()!.body, /1 candidate finding dropped after checking it against the code/);
+  assert.match(github.lastReview()!.body, /1 candidate finding left out because the code could not confirm it/);
+});
+
+test("an unconfirmed high-severity security finding is still posted, capped at minor", async () => {
+  const github = new FakeGitHubClient({ diff: diffFor(FILE_V1), files: { "src/refund.js": FILE_V1 } });
+  const provider = new FakeProvider((req) => {
+    if ((req.system ?? "").includes("verification judge")) {
+      const verdicts = [...req.messages[0].content.matchAll(/### Finding (\d+):/g)].map((m) => ({ id: Number(m[1]), verdict: "uncertain", reason: "auth middleware not shown" }));
+      return JSON.stringify({ verdicts });
+    }
+    return JSON.stringify({
+      summary: "s",
+      findings: [{ path: "src/refund.js", line: 3, severity: "high", category: "security", title: "Refund route has no ownership check", body: "Any caller can refund any order.", confidence: 0.8 }],
+    });
+  });
+  const gateway = new Gateway({ providers: new Map([["fake", provider]]), config: { orgs: { acme: { provider: "fake", apiKey: "k", model: "m" } } } });
+  const out = await runReview(job("h1"), { github, reviewer: new Reviewer({ gateway }) });
+  assert.equal(out.findingCount, 1);
+  const all = [github.lastReview()!.body, ...github.lastReview()!.comments.map((c) => c.body)].join("\n");
+  assert.match(all, /_🔒 Security_ \| _🟡 Minor_\n\n\*\*Refund route has no ownership check\.\*\*/);
+});
+
+test("a review the host refuses over one inline anchor is re-posted with every finding in the body", async () => {
+  const github = new FakeGitHubClient({ diff: diffFor(FILE_V1), files: { "src/refund.js": FILE_V1 }, rejectInlineComments: true });
+  const { reviewer } = wire({ findings: [{ ...BUG, line: 3 }] });
+  await runReview(job("h1"), { github, reviewer });
+  assert.equal(github.submissions.length, 1, "the review landed");
+  const review = github.lastReview()!;
+  assert.equal(review.comments.length, 0);
+  assert.match(review.body, /\*\*Actionable comments posted: 1\*\*/);
+  assert.match(review.body, /<summary>⚠️ Review comments \(1\)<\/summary>/);
+  assert.match(review.body, /Refund charges the customer instead of refunding/);
 });
 
 test("a finding on a file the pull request does not touch is dropped, not posted", async () => {

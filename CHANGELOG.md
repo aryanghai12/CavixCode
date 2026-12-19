@@ -5,6 +5,62 @@ All notable changes to Cavix are recorded here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed: a stale false positive held PR #3, inline comments almost never posted
+
+The review Cavix posted on PR #3 on 2026-12-18 had found nothing new, which was
+correct. Its only content was "Hardcoded API key/secret ... raised 3 times",
+carried from the November reviews. The scanner that raised it had since been
+fixed, but the ledger carries an open finding until its file changes, and this
+file never would. Across every PR, findings also landed "outside the diff"
+almost every time, so inline comments were close to never posted.
+
+**False positives.**
+- Carried findings are re-checked on every review. One raised by a scanner is
+  re-scanned with today's rules over the added lines, and one raised by a model
+  goes back through the grounding judge. Either way, a finding the checks no
+  longer support is **withdrawn** (a new ledger resolution) instead of carried
+  forever. Org policy and cross-repo findings are never withdrawn.
+- Findings the judge marks "uncertain" are no longer posted. The exception is
+  high-severity security findings, which are posted capped at minor. The review
+  details say how many were left out.
+
+**Inline comments.**
+- On GitHub a finding may sit on any line the hunk shows, context lines
+  included. On hosts that only take added lines, it moves to the nearest added
+  line of the same hunk, at most 3 lines away. "Outside diff range" now means
+  genuinely outside every hunk. A range never spans two hunks.
+- If GitHub rejects a review over one bad anchor (422), it is re-posted with
+  every finding in the body instead of failing.
+- GitLab, Bitbucket, Bitbucket Data Center and Azure DevOps used to drop a
+  refused anchor while logging that it was "in the summary", which it never
+  was. A refused anchor is now posted in a follow-up comment. A 404 counts as a
+  refusal.
+
+**Review layout.**
+- The header says what happened in one line. With no new findings it reads "No
+  new actionable comments. N findings from earlier reviews are still open",
+  not "Actionable comments posted: 0" followed by a NOTE repeating the table.
+- An overview table lists every actionable finding, worst first, with its
+  location and whether its detail is inline or below.
+- An inline comment shows its fix once: a committable suggestion when it applies
+  exactly, the diff otherwise. It used to show both.
+- "Outside diff range" is a plain fold instead of a callout wrapped around
+  nested folds. The carried-findings note no longer claims a check that never
+  ran.
+- Earlier Cavix reviews are collapsed to a one-line pointer once a new one
+  posts, so the PR shows one current review instead of a stack.
+
+**Robustness.**
+- `ledger.ts` had raw NUL bytes inside string literals, so git treated it as
+  binary: no diffs, and Cavix could not review its own ledger. They are now
+  `\u0000` escapes, which produce the same strings and the same fingerprints.
+- Calls to code hosts time out after 30s, and control-plane GitHub calls after
+  20s. External linters are killed after 120s. Each of these could hang a review
+  indefinitely before.
+- The control-plane answers malformed JSON, or a JSON body that is not an
+  object, with 400 instead of a 500 or a crash. An oversized body stops being
+  read.
+
 ### Fixed: reviews that found nothing, said the wrong thing, and posted when they should not have
 
 An audit against a real pull request (#3 on this repository) showed the review

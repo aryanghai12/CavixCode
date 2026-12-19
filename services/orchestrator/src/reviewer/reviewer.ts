@@ -68,6 +68,14 @@ export interface JudgeOutcome {
   findings: Finding[];
   /** What the judge refuted against the code, with its reason. */
   rejected: Array<{ finding: Finding; reason: string }>;
+  /**
+   * What the judge could neither confirm nor refute, and Cavix therefore does
+   * not post. A reviewer that "proves its findings before it speaks" does not
+   * speak on a maybe. The one exception, high-severity security, stays in
+   * `findings` with its severity capped, because a missed vulnerability costs
+   * more than a comment somebody closes.
+   */
+  unconfirmed: Array<{ finding: Finding; reason: string }>;
   /** False when the judge could not run; `findings` is then the input unchanged. */
   judged: boolean;
   costUsd: number;
@@ -203,7 +211,7 @@ export class Reviewer {
       if (f.immutable || f.source === "policy" || f.source === "telemetry" || f.agent === "cross-repo") pass.push(f);
       else candidates.push(f);
     }
-    if (candidates.length === 0) return { findings: input.findings, rejected: [], judged: true, costUsd: 0 };
+    if (candidates.length === 0) return { findings: input.findings, rejected: [], unconfirmed: [], judged: true, costUsd: 0 };
 
     const numberedDiff = renderDiffForModel(input.diff, 60_000);
     const batches: Finding[][] = [];
@@ -212,6 +220,7 @@ export class Reviewer {
     let costUsd = 0;
     const kept: Finding[] = [];
     const rejected: Array<{ finding: Finding; reason: string }> = [];
+    const unconfirmed: Array<{ finding: Finding; reason: string }> = [];
     let anyJudged = false;
 
     const results = await Promise.all(
@@ -273,16 +282,18 @@ export class Reviewer {
         }
         if (v.verdict === "confirmed") {
           kept.push({ ...f, severity, line, ...(endLine ? { endLine } : { endLine: undefined }), confidence: Math.min(0.97, Math.max(f.confidence, 0.85)) });
-        } else {
-          // Plausible but unproven. It may still be worth a look, so it is not
-          // deleted, but it must not pose as a blocking defect.
+        } else if (f.category === "security" && SEVERITY_RANK[f.severity] >= SEVERITY_RANK.high) {
+          // Plausible but unproven, and the one kind worth surfacing anyway. It
+          // must not pose as a blocking defect.
           const capped: Severity = SEVERITY_RANK[severity] > SEVERITY_RANK.medium ? "medium" : severity;
           kept.push({ ...f, severity: capped, line, ...(endLine ? { endLine } : { endLine: undefined }), confidence: Math.min(f.confidence, 0.6) });
+        } else {
+          unconfirmed.push({ finding: f, reason: v.reason || "the code shown does not confirm it" });
         }
       });
     }
 
-    return { findings: [...pass, ...kept], rejected, judged: anyJudged, costUsd };
+    return { findings: [...pass, ...kept], rejected, unconfirmed, judged: anyJudged, costUsd };
   }
 
   /**

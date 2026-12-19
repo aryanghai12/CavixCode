@@ -11,6 +11,9 @@
 
 import { createHash, randomBytes } from "node:crypto";
 
+/** One GitHub call may not hold a sign-in or an install page open forever. */
+const GITHUB_TIMEOUT_MS = 20_000;
+
 const GH_API = "https://api.github.com";
 const GH_OAUTH = "https://github.com/login/oauth";
 
@@ -207,6 +210,7 @@ function toTokens(data: TokenPayload): GitHubTokens {
 
 async function tokenRequest(body: Record<string, string>): Promise<TokenPayload> {
   const res = await fetch(`${GH_OAUTH}/access_token`, {
+    signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     method: "POST",
     headers: { accept: "application/json", "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -251,6 +255,7 @@ export async function revokeGrant(accessToken: string): Promise<void> {
   const c = githubConfig();
   const basic = Buffer.from(`${c.clientId}:${c.clientSecret}`).toString("base64");
   const res = await fetch(`${GH_API}/applications/${c.clientId}/grant`, {
+    signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     method: "DELETE",
     headers: {
       authorization: `Basic ${basic}`,
@@ -290,6 +295,7 @@ export async function refreshTokens(refreshToken: string): Promise<GitHubTokens>
 
 async function ghGet<T>(token: string, path: string): Promise<T> {
   const res = await fetch(`${GH_API}${path}`, {
+    signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "cavix" },
   });
   if (res.status === 401) {

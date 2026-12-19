@@ -1,9 +1,12 @@
+import { timedFetch } from "../http.ts";
 import {
   INLINE_MARKER,
   REVIEW_MARKER,
+  unanchoredComment,
   type AuthIdentity,
   type CheckRunInput,
   type DiffLimitation,
+  type InlineComment,
   type OwnReview,
   type PlatformCapabilities,
   type PostedReview,
@@ -91,7 +94,7 @@ export class RestBitbucketServerClient implements ReviewPlatform {
     this.root = opts.baseUrl.replace(/\/+$/, "");
     this.api = `${this.root}/rest/api/1.0`;
     this.webUrl = this.root;
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);
     this.logger = opts.logger;
   }
 
@@ -249,9 +252,10 @@ export class RestBitbucketServerClient implements ReviewPlatform {
     if (!top) throw new Error(`bitbucket-server: could not post the review comment on #${ref.number}`);
 
     let posted = 0;
+    const refused: InlineComment[] = [];
     for (const c of review.comments) {
       try {
-        await this.post(ref, url, {
+        const anchored = await this.post(ref, url, {
           text: c.body,
           anchor: {
             path: c.path,
@@ -262,13 +266,20 @@ export class RestBitbucketServerClient implements ReviewPlatform {
             fileType: "TO",
           },
         });
+        // A 404 comes back as null rather than an error: the host does not
+        // know that file or line, which is a refusal like any other.
+        if (!anchored) throw new Error("anchor not found");
         posted++;
       } catch {
-        // An anchor the server will not take. The finding is in the summary.
+        // An anchor the server will not take. Posted below, never lost.
+        refused.push(c);
       }
     }
+    if (refused.length > 0) {
+      await this.post(ref, url, { text: unanchoredComment(refused) }).catch(() => undefined);
+    }
     if (posted < review.comments.length) {
-      this.logger?.info("bitbucket data center refused some inline anchors; the findings are still in the summary", {
+      this.logger?.info("bitbucket data center refused some inline anchors; posted them as a follow-up comment", {
         repo: `${ref.owner}/${ref.repo}`,
         pr: ref.number,
         wanted: review.comments.length,

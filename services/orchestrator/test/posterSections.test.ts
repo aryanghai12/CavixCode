@@ -70,9 +70,10 @@ const DELTA = { fromSha: "a3f8c2199", toSha: "7b2e904aa", commits: 2, filesRerea
 test("findings still open from earlier reviews are listed with where and when", () => {
   const built = buildReviewSubmission(resultWith(), DIFF, { ref: REF, carried: [entry()] });
   const body = built.submission.body;
-  assert.match(body, /1 finding from earlier reviews is still open/);
+  assert.match(body, /^<!-- cavix:review -->\n\*\*No new actionable comments\.\*\* 1 finding from earlier reviews is still open, listed below\./);
+  assert.doesNotMatch(body, /\[!NOTE\]/, "said once, in the header, not again in a callout");
   assert.match(body, /<summary>🔁 Still open from earlier reviews \(1\)<\/summary>/);
-  assert.match(body, /\| 🟠 Major \| Refund is not idempotent under retry <sub>raised 2 times<\/sub> \| \[`src\/api\/ledger\.ts:210`\]/);
+  assert.match(body, /\| 🟠 Major \| Refund is not idempotent under retry <sub>\(2 reviews\)<\/sub> \| \[`src\/api\/ledger\.ts:210`\]/);
   assert.match(body, /\| \[`old1111`\]\S+ \|/);
   assert.doesNotMatch(body, /No actionable comments were generated/, "a PR with open findings is never called clean");
 });
@@ -90,6 +91,14 @@ test("what this push resolved is shown, struck through", () => {
   }).submission.body;
   assert.match(body, /<summary>✅ Resolved since the last review \(1\)<\/summary>/);
   assert.match(body, /~~Refund is not idempotent under retry~~ in `src\/api\/ledger\.ts` \(fixed\)/);
+});
+
+test("a finding Cavix withdrew is shown as withdrawn, not as fixed", () => {
+  const body = buildReviewSubmission(resultWith(), DIFF, {
+    ref: REF,
+    resolved: [entry({ state: "resolved", resolution: "withdrawn", title: "Hardcoded API key/secret" })],
+  }).submission.body;
+  assert.match(body, /~~Hardcoded API key\/secret~~ in `src\/api\/ledger\.ts` \(withdrawn: Cavix re-checked it and no longer stands by it\)/);
 });
 
 test("the review details name the commit range a re-review covered", () => {

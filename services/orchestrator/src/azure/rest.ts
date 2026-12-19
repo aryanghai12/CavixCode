@@ -1,10 +1,13 @@
+import { timedFetch } from "../http.ts";
 import { buildUnifiedDiff, type FileVersions } from "@cavix/differ";
 import {
   INLINE_MARKER,
   REVIEW_MARKER,
+  unanchoredComment,
   type AuthIdentity,
   type CheckRunInput,
   type DiffLimitation,
+  type InlineComment,
   type OwnReview,
   type PlatformCapabilities,
   type PostedReview,
@@ -149,7 +152,7 @@ export class RestAzureClient implements ReviewPlatform {
     this.tokens = opts.tokens;
     this.root = (opts.baseUrl ?? "https://dev.azure.com").replace(/\/+$/, "");
     this.webUrl = this.root;
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);
     this.logger = opts.logger;
     this.maxDiffFiles = opts.maxDiffFiles ?? MAX_DIFF_FILES;
   }
@@ -417,9 +420,10 @@ export class RestAzureClient implements ReviewPlatform {
     if (!summary) throw new Error(`azure: could not post the review thread on !${ref.number}`);
 
     let posted = 0;
+    const refused: InlineComment[] = [];
     for (const c of review.comments) {
       try {
-        await this.post(ref, url, {
+        const anchored = await this.post(ref, url, {
           comments: [{ parentCommentId: 0, content: c.body, commentType: "text" }],
           status: "active",
           threadContext: {
@@ -434,14 +438,24 @@ export class RestAzureClient implements ReviewPlatform {
             rightFileEnd: { line: c.line, offset: 2 },
           },
         });
+        // A 404 comes back as null rather than an error: the host does not
+        // know that file or line, which is a refusal like any other.
+        if (!anchored) throw new Error("anchor not found");
         posted++;
       } catch {
         // An anchor Azure will not take (the line moved, the file is not in
-        // this iteration). The finding is already named in the summary.
+        // this iteration). Posted below, never lost.
+        refused.push(c);
       }
     }
+    if (refused.length > 0) {
+      await this.post(ref, url, {
+        comments: [{ parentCommentId: 0, content: unanchoredComment(refused), commentType: "text" }],
+        status: "active",
+      }).catch(() => undefined);
+    }
     if (posted < review.comments.length) {
-      this.logger?.info("azure refused some inline anchors; the findings are still in the summary", {
+      this.logger?.info("azure refused some inline anchors; posted them as a follow-up thread", {
         repo: ref.repo,
         pr: ref.number,
         wanted: review.comments.length,

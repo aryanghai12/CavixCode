@@ -167,6 +167,30 @@ export const REVIEW_MARKER = "<!-- cavix:review -->";
  */
 export const INLINE_MARKER = "<!-- cavix:inline -->";
 
+/**
+ * The comments a host refused to anchor, as ONE follow-up comment.
+ *
+ * Hosts without a review object (GitLab, Bitbucket, Bitbucket Data Center,
+ * Azure DevOps) post the summary first and each inline comment after it. The
+ * summary does not repeat what is posted inline, so a refused anchor used to
+ * lose that finding outright while the log claimed it was "in the summary".
+ * Returns "" when nothing was refused.
+ */
+export function unanchoredComment(refused: readonly InlineComment[]): string {
+  if (refused.length === 0) return "";
+  const out = [
+    `**${refused.length === 1 ? "1 comment" : `${refused.length} comments`} could not be placed on the line ${refused.length === 1 ? "it is" : "they are"} about**, so ${refused.length === 1 ? "it is" : "they are"} posted here instead.`,
+  ];
+  for (const c of refused) {
+    const body = c.body
+      .replace(INLINE_MARKER, "")
+      .replace(/<!--\s*cavix:inline:[^>]*-->/g, "")
+      .trim();
+    out.push("", "---", "", `\`${c.path}:${c.startLine !== undefined && c.startLine < c.line ? `${c.startLine}-${c.line}` : c.line}\``, "", body);
+  }
+  return out.join("\n");
+}
+
 /** One of Cavix's own inline comments, as read back off the pull request. */
 export interface OwnInlineComment {
   id: number;
@@ -189,7 +213,17 @@ export interface OwnReview {
    * service woke from sleep posted the same review again.
    */
   commitId?: string;
+  /** Set once a later review has collapsed this one. See `SUPERSEDED_MARKER`. */
+  superseded?: boolean;
 }
+
+/**
+ * Hidden marker on a review a later review has replaced.
+ *
+ * The review keeps `REVIEW_MARKER` (it is still Cavix's, and still records the
+ * commit it reviewed) and gains this, so it is collapsed once and never again.
+ */
+export const SUPERSEDED_MARKER = "<!-- cavix:superseded -->";
 
 /**
  * One completed CI run, as GitHub Actions reports it. Stage 6's raw material.
@@ -402,6 +436,14 @@ export interface ReviewPlatform {
    * without it falls back to deleting the comment.
    */
   updateReviewComment?(ref: PullRef, commentId: number, body: string): Promise<void>;
+  /**
+   * Rewrite the body of one of our own past reviews.
+   *
+   * Optional. Used to collapse a review a newer one has replaced, so the pull
+   * request shows one current review instead of a stack of near-identical ones
+   * that disagree about what is open. A host without it keeps the old bodies.
+   */
+  updateReviewBody?(ref: PullRef, reviewId: number, body: string): Promise<void>;
   /**
    * Open the Cavix row in the PR's Checks box. Returns 0 when the check could
    * not be created, which is an ordinary outcome rather than an error: check

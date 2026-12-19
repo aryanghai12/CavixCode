@@ -1,3 +1,4 @@
+import { timedFetch } from "../http.ts";
 import { createSign } from "node:crypto";
 import type { TokenProvider } from "./rest.ts";
 
@@ -163,7 +164,7 @@ export class GitHubAppTokenProvider implements TokenProvider {
     this.appId = String(opts.appId ?? "").trim();
     this.privateKey = normalizePrivateKey(opts.privateKey ?? "");
     this.baseUrl = opts.baseUrl ?? "https://api.github.com";
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);
     this.userAgent = opts.userAgent ?? "cavix-orchestrator";
     this.logger = opts.logger;
 
