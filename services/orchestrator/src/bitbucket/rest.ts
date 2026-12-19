@@ -1,9 +1,12 @@
+import { timedFetch } from "../http.ts";
 import {
   INLINE_MARKER,
   REVIEW_MARKER,
+  unanchoredComment,
   type AuthIdentity,
   type CheckRunInput,
   type DiffLimitation,
+  type InlineComment,
   type OwnReview,
   type PlatformCapabilities,
   type PostedReview,
@@ -110,7 +113,7 @@ export class RestBitbucketClient implements ReviewPlatform {
   constructor(opts: RestBitbucketOptions) {
     this.tokens = opts.tokens;
     this.api = (opts.baseUrl ?? "https://api.bitbucket.org/2.0").replace(/\/$/, "");
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);
     this.logger = opts.logger;
   }
 
@@ -245,16 +248,24 @@ export class RestBitbucketClient implements ReviewPlatform {
     if (!top) throw new Error(`bitbucket: could not post the review comment on #${ref.number}`);
 
     let posted = 0;
+    const refused: InlineComment[] = [];
     for (const c of review.comments) {
       try {
-        await this.post(ref, url, { content: { raw: c.body }, inline: { path: c.path, to: c.line } });
+        const anchored = await this.post(ref, url, { content: { raw: c.body }, inline: { path: c.path, to: c.line } });
+        // A 404 comes back as null rather than an error: the host does not
+        // know that file or line, which is a refusal like any other.
+        if (!anchored) throw new Error("anchor not found");
         posted++;
       } catch {
-        // An anchor Bitbucket will not take. The finding is in the summary.
+        // An anchor Bitbucket will not take. Posted below, never lost.
+        refused.push(c);
       }
     }
+    if (refused.length > 0) {
+      await this.post(ref, url, { content: { raw: unanchoredComment(refused) } }).catch(() => undefined);
+    }
     if (posted < review.comments.length) {
-      this.logger?.info("bitbucket refused some inline anchors; the findings are still in the summary", {
+      this.logger?.info("bitbucket refused some inline anchors; posted them as a follow-up comment", {
         repo: `${ref.owner}/${ref.repo}`,
         pr: ref.number,
         wanted: review.comments.length,

@@ -90,29 +90,66 @@ test("an actionable finding on an added line becomes an inline comment with kind
   assert.equal(c.line, 12);
   assert.match(c.body, /^<!-- cavix:inline -->\n<!-- cavix:inline:fp=[0-9a-f]+ -->\n_🔒 Security_ \| _🟠 Major_\n\n\*\*SQL injection via string concatenation\.\*\*/);
   assert.match(c.body, /user\.id is concatenated into SQL\./);
-  // The fix as a diff against the exact line it replaces...
-  assert.match(c.body, /<summary>🐛 Proposed fix<\/summary>\n\n```diff\n-  db\.query\("SELECT \* FROM u WHERE id = " \+ user\.id\);\n\+  db\.query\("SELECT \* FROM u WHERE id = \?", \[user\.id\]\);\n```/);
-  // ...and, because it replaces exactly the anchored line, one click to apply.
+  // It replaces exactly the anchored line, so the fix is one click to apply,
+  // and it is shown once: not again as a diff underneath.
   assert.match(c.body, /<summary>📝 Committable suggestion<\/summary>[\s\S]*```suggestion\n  db\.query/);
+  assert.doesNotMatch(c.body, /Proposed fix/, "the same fix is never on the page twice");
   assert.match(c.body, /<summary>🤖 Prompt for AI Agents<\/summary>/);
   assert.match(c.body, /In src\/auth\.js around line 12: SQL injection via string concatenation\./);
   assert.ok(fingerprintFromComment(c.body), "a later review can recognise it");
 });
 
-test("a multi-line finding anchors as a range only when both ends are added lines", () => {
+test("a multi-line finding anchors as a range only when both ends are anchorable", () => {
   const ranged = buildReviewSubmission(resultWith(finding({ endLine: 13 })), DIFF, { ref: REF });
   assert.equal(ranged.submission.comments[0].startLine, 12);
   assert.equal(ranged.submission.comments[0].line, 13);
 
-  const halfOff = buildReviewSubmission(resultWith(finding({ line: 11, endLine: 12 })), DIFF, { ref: REF });
-  assert.equal(halfOff.submission.comments[0].startLine, undefined, "a start line off the diff would 422 the review");
-  assert.equal(halfOff.submission.comments[0].line, 12);
+  // GitHub takes any line the hunk shows, context included.
+  const github = buildReviewSubmission(resultWith(finding({ line: 11, endLine: 12 })), DIFF, { ref: REF });
+  assert.equal(github.submission.comments[0].startLine, 11);
+  assert.equal(github.submission.comments[0].line, 12);
+
+  // GitLab takes added lines only, so the context end of the range is dropped.
+  const gitlab = buildReviewSubmission(resultWith(finding({ line: 11, endLine: 12 })), DIFF, { ref: REF, platform: "gitlab" });
+  assert.equal(gitlab.submission.comments[0].startLine, undefined, "a start line the host rejects would sink the review");
+  assert.equal(gitlab.submission.comments[0].line, 12);
+});
+
+test("a finding on a context line of a hunk goes inline, not to the bottom of the review", () => {
+  const onGuard = finding({ line: 11, title: "Token cached before the user is checked", suggestion: undefined });
+  const github = buildReviewSubmission(resultWith(onGuard), DIFF, { ref: REF });
+  assert.equal(github.inlineCount, 1);
+  assert.equal(github.submission.comments[0].line, 11, "on the line at fault");
+  assert.doesNotMatch(github.submission.body, /Outside diff range/);
+
+  // A host that only takes added lines gets it on the nearest added line of the same hunk.
+  const bitbucket = buildReviewSubmission(resultWith(onGuard), DIFF, { ref: { ...REF, platform: "bitbucket" }, platform: "bitbucket" });
+  assert.equal(bitbucket.inlineCount, 1);
+  assert.equal(bitbucket.submission.comments[0].line, 12);
+});
+
+test("a range spanning two hunks is never sent as one comment", () => {
+  const twoHunks = `diff --git a/src/a.js b/src/a.js
+--- a/src/a.js
++++ b/src/a.js
+@@ -1,2 +1,3 @@
+ one
++two
+ three
+@@ -20,2 +21,3 @@
+ twenty
++twenty-one
+ twenty-two
+`;
+  const built = buildReviewSubmission(resultWith(finding({ path: "src/a.js", line: 2, endLine: 22, suggestion: undefined })), twoHunks, { ref: REF });
+  assert.equal(built.submission.comments[0].startLine, undefined);
+  assert.equal(built.submission.comments[0].line, 2);
 });
 
 test("a one-click suggestion is offered only when it replaces exactly the lines it was written for", () => {
-  // The finding spans 11-12 but only 12 is anchorable, so a suggestion button
-  // would paste two lines of fix over one line of code.
-  const built = buildReviewSubmission(resultWith(finding({ line: 11, endLine: 12 })), DIFF, { ref: REF });
+  // The finding spans 11-12 but GitLab can only anchor 12, so a suggestion
+  // button would paste two lines of fix over one line of code.
+  const built = buildReviewSubmission(resultWith(finding({ line: 11, endLine: 12 })), DIFF, { ref: REF, platform: "gitlab" });
   const body = built.submission.comments[0].body;
   assert.doesNotMatch(body, /```suggestion/);
   assert.match(body, /<summary>🐛 Proposed fix<\/summary>\n\n```diff\n-  cache\.set/);
@@ -141,10 +178,19 @@ test("a finding that cannot be anchored keeps its full detail under 'Outside dif
   assert.equal(built.actionableCount, 1);
   const body = built.submission.body;
   assert.match(body, /\*\*Actionable comments posted: 1\*\*/);
-  assert.match(body, /> \[!CAUTION\]\n> Some comments are outside the diff/);
-  assert.match(body, /> <summary>⚠️ Outside diff range comments \(1\)<\/summary>/);
+  assert.match(body, /<summary>⚠️ Outside diff range comments \(1\)<\/summary>/);
+  assert.match(body, /These lines are not part of the diff, so they cannot carry an inline comment\./);
+  assert.match(body, /\| 🟠 Major \| SQL injection via string concatenation \| \[`src\/auth\.js:999`\]\S+ \| below, outside the diff \|/, "listed in the overview");
   assert.match(body, /The full explanation, not just a title\./);
   assert.match(body, /\[`999`\]\(https:\/\/github\.com\/acme\/widgets\/blob\/abc1234def\/src\/auth\.js#L999\)/);
+});
+
+test("the review opens with every actionable finding at a glance, worst first", () => {
+  const minor = finding({ line: 13, severity: "medium", category: "correctness", title: "Return value dropped", suggestion: undefined });
+  const body = buildReviewSubmission(resultWith(minor, finding()), DIFF, { ref: REF }).submission.body;
+  const table = body.slice(body.indexOf("| Severity | Finding | Location | Detail |"));
+  assert.ok(table.indexOf("SQL injection") < table.indexOf("Return value dropped"), "worst first");
+  assert.match(body, /\| 🟡 Minor \| Return value dropped \| \[`src\/auth\.js:13`\]\S+ \| inline comment \|/);
 });
 
 test("a clean review says so plainly", () => {

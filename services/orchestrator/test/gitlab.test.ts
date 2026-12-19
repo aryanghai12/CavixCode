@@ -152,9 +152,9 @@ test("the review is a summary note plus a discussion per finding", async () => {
 });
 
 test("an anchor GitLab refuses costs the anchor, never the review", async () => {
-  // The finding is already named in the summary, so a rejected position is a
-  // lost convenience. Losing the whole review over one stale line would not be.
-  const { impl } = api({
+  // A rejected position is a lost convenience, posted as a follow-up note.
+  // Losing the whole review over one stale line would not be.
+  const { impl, calls } = api({
     "/merge_requests/12/notes": { id: 501 },
     "/merge_requests/12/discussions": new Response("line does not exist", { status: 400 }),
     "/merge_requests/12": { diff_refs: { base_sha: "b", head_sha: "h", start_sha: "s" } },
@@ -174,6 +174,11 @@ test("an anchor GitLab refuses costs the anchor, never the review", async () => 
   // Reported, never stored on the client: one instance serves every review this
   // orchestrator runs at once, so a counter there would name the wrong one.
   assert.deepEqual(logged[0], { repo: "acme/platform/billing", mr: 12, wanted: 1, anchored: 0 });
+  // The summary does not repeat inline findings, so the refused one is posted
+  // as a note of its own rather than lost.
+  const notes = calls.filter((c) => c.method === "POST" && c.url.endsWith("/merge_requests/12/notes"));
+  assert.equal(notes.length, 2, "the summary, then the follow-up");
+  assert.match((notes[1].body as { body: string }).body, /1 comment could not be placed on the line it is about[\s\S]*`a\.js:9`[\s\S]*x/);
 });
 
 test("the diff refs are reused from the diff fetch instead of re-read", async () => {

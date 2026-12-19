@@ -1,6 +1,7 @@
 import {
   FULL_CAPABILITIES,
   REVIEW_MARKER,
+  SUPERSEDED_MARKER,
   type AuthIdentity,
   type CheckRunInput,
   type DiffLimitation,
@@ -53,6 +54,11 @@ export interface FakeGitHubOptions {
    */
   failPostReview?: boolean;
   /**
+   * Reject any review that carries inline comments, the way GitHub answers a
+   * review with one anchor it will not take: a 422 for the whole submission.
+   */
+  rejectInlineComments?: boolean;
+  /**
    * Pretend to be a platform other than GitHub, with its own capabilities.
    *
    * The workflow must behave the same everywhere except where a capability is
@@ -104,6 +110,7 @@ export class FakeGitHubClient implements ReviewPlatform {
   private readonly noChecks: boolean;
   /** Public so a test can switch it on partway through a sequence. */
   failPostReview: boolean;
+  rejectInlineComments: boolean;
   private readonly draft: boolean;
   private readonly workflowRuns: WorkflowRun[];
   private readonly commentIds = new Map<number, number>();
@@ -120,6 +127,7 @@ export class FakeGitHubClient implements ReviewPlatform {
     this.files = { ...(opts.files ?? {}) };
     this.noChecks = opts.noChecks === true;
     this.failPostReview = opts.failPostReview === true;
+    this.rejectInlineComments = opts.rejectInlineComments === true;
     this.draft = opts.draft === true;
     this.workflowRuns = opts.workflowRuns ?? [];
     this.platform = opts.platform ?? "github";
@@ -239,6 +247,9 @@ export class FakeGitHubClient implements ReviewPlatform {
 
   async postReview(ref: PullRef, review: ReviewSubmission): Promise<PostedReview> {
     if (this.failPostReview) throw new Error("github: post review HTTP 422 Unprocessable Entity");
+    if (this.rejectInlineComments && review.comments.length > 0) {
+      throw new Error('github: post review HTTP 422 Unprocessable Entity: {"message":"Line could not be resolved"}');
+    }
     this.seq++;
     const id = 1000 + this.seq;
     this.submissions.push({ ref, review });
@@ -261,7 +272,18 @@ export class FakeGitHubClient implements ReviewPlatform {
     return this.submissions
       .map((s, i) => ({ id: 1001 + i, state: this.reviewState.get(1001 + i) ?? "COMMENTED", body: s.review.body, commitId: s.ref.headSha }))
       .filter((r) => r.body.includes(REVIEW_MARKER))
-      .map(({ id, state, commitId }) => ({ id, state, ...(commitId ? { commitId } : {}) }));
+      .map(({ id, state, commitId, body }) => ({
+        id,
+        state,
+        ...(commitId ? { commitId } : {}),
+        ...(body.includes(SUPERSEDED_MARKER) ? { superseded: true } : {}),
+      }));
+  }
+
+  async updateReviewBody(_ref: PullRef, reviewId: number, body: string): Promise<void> {
+    const sub = this.submissions[reviewId - 1001];
+    if (!sub) throw new Error(`fake github: no review ${reviewId}`);
+    sub.review = { ...sub.review, body };
   }
 
   async dismissReview(_ref: PullRef, reviewId: number, message: string): Promise<void> {

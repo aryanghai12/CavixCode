@@ -1,7 +1,8 @@
 import {
   parseUnifiedDiff,
-  commentableLines,
+  anchorLines,
   SEVERITY_RANK,
+  type AnchorLine,
   type ChangeCohort,
   type DiffFile,
   type FileChange,
@@ -161,6 +162,8 @@ export interface PosterOptions {
   suppressedCount?: number;
   /** Findings the grounding judge refuted against the code and Cavix did not post. */
   refutedCount?: number;
+  /** Findings the grounding judge could not confirm from the code and Cavix did not post. */
+  unconfirmedCount?: number;
   preMerge?: PreMergeResult;
   requestChanges?: boolean;
   sections?: ReviewSections;
@@ -282,13 +285,14 @@ export function buildReviewSubmission(
   opts: PosterOptions = {},
 ): BuiltReview {
   const files = parseUnifiedDiff(diff);
-  const anchors = commentableLines(files);
+  const anchors = anchorLines(files);
   const text = lineTextOf(files);
   const sections = opts.sections ?? ALL_SECTIONS;
   const platform = opts.platform ?? opts.ref?.platform ?? "github";
 
   const ordered = [...result.findings].sort(bySeverity);
   const inline: InlineComment[] = [];
+  const inlineFindings: Finding[] = [];
   const outside: Finding[] = [];
   const nitpicks: Finding[] = [];
 
@@ -298,8 +302,9 @@ export function buildReviewSubmission(
       continue;
     }
     const lines = anchors.get(f.path);
-    const anchor = sections.inlineFindings && lines ? anchorFor(f, lines) : null;
+    const anchor = sections.inlineFindings && lines ? anchorFor(f, lines, platform) : null;
     if (anchor) {
+      inlineFindings.push(f);
       inline.push({
         path: f.path,
         line: anchor.line,
@@ -311,7 +316,7 @@ export function buildReviewSubmission(
     }
   }
 
-  const body = renderReviewBody(result, files, inline.length, outside, nitpicks, opts, text);
+  const body = renderReviewBody(result, files, inlineFindings, outside, nitpicks, opts, text);
   const event: ReviewEvent = opts.requestChanges ? "REQUEST_CHANGES" : "COMMENT";
   return {
     submission: { body, event, comments: inline },
@@ -324,17 +329,57 @@ export function buildReviewSubmission(
 }
 
 /**
- * Pick the line(s) to hang an inline comment on. Multi-line only when BOTH ends
- * are added lines: a start_line that is not in the diff is a 422 that sinks the
- * whole review.
+ * Hosts whose inline comments may sit on ANY line the diff shows on the new
+ * side, context lines included. Everywhere else an anchor has to be an added
+ * line: GitLab needs both old and new line numbers for a context line, and
+ * Bitbucket Data Center rejects a lineType that disagrees with the line.
  */
-function anchorFor(f: Finding, commentable: Set<number>): { line: number; startLine?: number } | null {
+const CONTEXT_ANCHORS: ReadonlySet<PlatformName> = new Set(["github"]);
+
+/** How far a finding may be moved to reach an added line in its own hunk. */
+const SNAP_LINES = 3;
+
+/**
+ * Pick the line(s) to hang an inline comment on.
+ *
+ * A finding belongs on the line at fault whenever the host can show it there.
+ * It goes to the "outside the diff" fold only when the line is genuinely
+ * outside every hunk, which is what that fold is for. It used to be the
+ * destination for anything not on an added line, so a finding about the guard
+ * one line above a change, still visible in the diff, was filed at the bottom
+ * of the review and nobody read it.
+ *
+ * Multi-line only when both ends are anchorable and in the SAME hunk: GitHub
+ * rejects a range that spans two hunks, and one rejected comment is a 422 that
+ * sinks the whole review.
+ */
+function anchorFor(
+  f: Finding,
+  lines: Map<number, AnchorLine>,
+  platform: PlatformName,
+): { line: number; startLine?: number } | null {
+  const anyLine = CONTEXT_ANCHORS.has(platform);
+  const ok = (n: number) => {
+    const l = lines.get(n);
+    return l !== undefined && (anyLine || l.added);
+  };
   const end = f.endLine !== undefined && f.endLine > f.line ? f.endLine : f.line;
-  if (end !== f.line && commentable.has(f.line) && commentable.has(end)) {
+  if (end !== f.line && ok(f.line) && ok(end) && lines.get(f.line)!.hunk === lines.get(end)!.hunk) {
     return { line: end, startLine: f.line };
   }
-  if (commentable.has(f.line)) return { line: f.line };
-  if (end !== f.line && commentable.has(end)) return { line: end };
+  if (ok(f.line)) return { line: f.line };
+  if (end !== f.line && ok(end)) return { line: end };
+  // On a host that only takes added lines, a finding on a context line of a
+  // hunk moves to the nearest added line of that same hunk, a few lines away
+  // at most. Further than that and the comment would point at different code.
+  const home = lines.get(f.line);
+  if (!home) return null;
+  for (let d = 1; d <= SNAP_LINES; d++) {
+    for (const n of [f.line + d, f.line - d]) {
+      const l = lines.get(n);
+      if (l && l.added && l.hunk === home.hunk) return { line: n };
+    }
+  }
   return null;
 }
 
@@ -379,34 +424,39 @@ function renderInlineBody(
 
   if (sections.proof && f.verification?.status === "VERIFIED") parts.push("", ...renderProof(f.verification));
 
-  const fix = renderFix(f, text);
-  if (fix.length > 0) parts.push("", ...fix);
-
+  // One fix, shown once. A committable suggestion when the host can apply it
+  // to exactly the lines it was written for; the fix as a diff otherwise.
+  // Showing both put the same three lines on the page twice.
   const suggestion = f.suggestion?.replace(/\n+$/, "");
-  if (suggestion && suggestion.trim() !== "") {
-    const span = { start: f.line, end: f.endLine && f.endLine > f.line ? f.endLine : f.line };
-    const anchored = { start: anchor.startLine ?? anchor.line, end: anchor.line };
-    // A one-click suggestion replaces exactly the anchored lines. Offered only
-    // when those are the lines it was written for: otherwise the button would
-    // paste a three-line fix over one line and break the file.
-    const oneClick =
-      (platform === "github" || platform === "gitlab") && span.start === anchored.start && span.end === anchored.end;
-    if (oneClick) {
-      parts.push(
-        "",
-        "<details>",
-        "<summary>📝 Committable suggestion</summary>",
-        "",
-        "> [!IMPORTANT]",
-        "> Review the change before committing: it replaces the highlighted lines exactly, and nothing else.",
-        "",
-        platform === "gitlab" ? "```suggestion:-0+0" : "```suggestion",
-        suggestion,
-        "```",
-        "",
-        "</details>",
-      );
-    }
+  const span = { start: f.line, end: f.endLine && f.endLine > f.line ? f.endLine : f.line };
+  const anchored = { start: anchor.startLine ?? anchor.line, end: anchor.line };
+  // A one-click suggestion replaces exactly the anchored lines. Offered only
+  // when those are the lines it was written for: otherwise the button would
+  // paste a three-line fix over one line and break the file.
+  const oneClick =
+    suggestion !== undefined &&
+    suggestion.trim() !== "" &&
+    (platform === "github" || platform === "gitlab") &&
+    span.start === anchored.start &&
+    span.end === anchored.end;
+  if (oneClick) {
+    parts.push(
+      "",
+      "<details>",
+      "<summary>📝 Committable suggestion</summary>",
+      "",
+      "> [!IMPORTANT]",
+      "> Review the change before committing: it replaces the highlighted lines exactly, and nothing else.",
+      "",
+      platform === "gitlab" ? "```suggestion:-0+0" : "```suggestion",
+      suggestion,
+      "```",
+      "",
+      "</details>",
+    );
+  } else {
+    const fix = renderFix(f, text);
+    if (fix.length > 0) parts.push("", ...fix);
   }
 
   parts.push("", ...agentPrompt(f));
@@ -556,7 +606,7 @@ export function buildResolvedComment(originalBody: string, fingerprint: string, 
 function renderReviewBody(
   result: ReviewResult,
   files: DiffFile[],
-  inlineCount: number,
+  inline: Finding[],
   outside: Finding[],
   nitpicks: Finding[],
   opts: PosterOptions,
@@ -566,24 +616,26 @@ function renderReviewBody(
   const sections = opts.sections ?? ALL_SECTIONS;
   const carried = opts.carried ?? [];
   const resolved = opts.resolved ?? [];
-  const actionable = inlineCount + outside.length;
+  const actionable = inline.length + outside.length;
 
   const head: string[] = [REVIEW_MARKER];
-  if (actionable === 0 && carried.length === 0) {
+  const earlier =
+    carried.length > 0
+      ? ` ${plural(carried.length, "finding")} from earlier reviews ${carried.length === 1 ? "is" : "are"} still open, listed below.`
+      : "";
+  if (actionable === 0) {
+    const minor = nitpicks.length > 0 ? ` ${plural(nitpicks.length, "minor note")} ${nitpicks.length === 1 ? "is" : "are"} folded below.` : "";
     head.push(
-      nitpicks.length > 0
-        ? "**No actionable comments were generated in the recent review.** A few minor notes are folded below."
-        : "**No actionable comments were generated in the recent review.** 🎉",
+      carried.length > 0
+        ? `**No new actionable comments.**${earlier}${minor}`
+        : nitpicks.length > 0
+          ? `**No actionable comments were generated in the recent review.**${minor}`
+          : "**No actionable comments were generated in the recent review.** 🎉",
     );
   } else {
     head.push(`**Actionable comments posted: ${actionable}**`);
-  }
-  if (carried.length > 0) {
-    head.push(
-      "",
-      `> [!NOTE]`,
-      `> ${plural(carried.length, "finding")} from earlier reviews ${carried.length === 1 ? "is" : "are"} still open. ${carried.length === 1 ? "It is" : "They are"} listed under **🔁 Still open from earlier reviews** below.`,
-    );
+    if (carried.length > 0) head.push("", earlier.trim());
+    head.push("", ...overviewTable(inline, outside, ref, sections.inlineFindings ? "below, outside the diff" : "below"));
   }
   if (opts.ledgerKnown === false) {
     head.push(
@@ -603,23 +655,18 @@ function renderReviewBody(
   if (limits.length > 0) sectionsOut.push(limits);
 
   if (outside.length > 0) {
-    const group = renderFindingGroup(
-      sections.inlineFindings ? "⚠️ Outside diff range comments" : "⚠️ Review comments",
-      outside,
-      ref,
-      sections,
-      text,
-      true,
-    );
     sectionsOut.push(
-      sections.inlineFindings
-        ? quote([
-            "[!CAUTION]",
-            "Some comments are outside the diff and can't be posted inline due to platform limitations.",
-            "",
-            ...group,
-          ])
-        : group,
+      renderFindingGroup(
+        sections.inlineFindings ? "⚠️ Outside diff range comments" : "⚠️ Review comments",
+        outside,
+        ref,
+        sections,
+        text,
+        true,
+        sections.inlineFindings
+          ? "These lines are not part of the diff, so they cannot carry an inline comment. Each one is still a finding to address."
+          : "",
+      ),
     );
   }
 
@@ -654,9 +701,24 @@ function renderReviewBody(
   return assemble(head, sectionsOut, footer(result, opts));
 }
 
-/** Prefix every line with "> ", so a whole section sits inside a callout. */
-function quote(lines: string[]): string[] {
-  return lines.map((l) => (l === "" ? ">" : `> ${l}`));
+/**
+ * Every actionable finding at a glance, worst first: what it is, where, and
+ * where its detail lives. A reader sees the whole review before opening a
+ * single fold or scrolling through the diff.
+ */
+function overviewTable(inline: Finding[], outside: Finding[], ref: ReviewLinkRef | undefined, below: string): string[] {
+  const rows = [
+    ...inline.map((f) => ({ f, where: "inline comment" })),
+    ...outside.map((f) => ({ f, where: below })),
+  ].sort((a, b) => bySeverity(a.f, b.f));
+  const out = ["| Severity | Finding | Location | Detail |", "| :-- | :-- | :-- | :-- |"];
+  for (const { f, where } of rows.slice(0, 25)) {
+    const proof = isVerified(f) ? " 🔬" : "";
+    out.push(`| ${SEVERITY_BADGE[f.severity]} | ${cell(f.title)}${proof} | ${locationLink(f, ref)} | ${where} |`);
+  }
+  if (rows.length > 25) out.push(`| | _and ${rows.length - 25} more_ | | |`);
+  if (rows.some(({ f }) => isVerified(f))) out.push("", "<sub>🔬 reproduced by running the code in a sealed sandbox.</sub>");
+  return out;
 }
 
 function blockingCallout(opts: PosterOptions): string[] {
@@ -707,10 +769,12 @@ function renderFindingGroup(
   sections: ReviewSections,
   text: LineText,
   withHeader: boolean,
+  note = "",
 ): string[] {
   const byPath = new Map<string, Finding[]>();
   for (const f of findings) byPath.set(f.path, [...(byPath.get(f.path) ?? []), f]);
   const out: string[] = ["<details>", `<summary>${label} (${findings.length})</summary><blockquote>`, ""];
+  if (note) out.push(`<sub>${note}</sub>`, "");
   for (const [path, list] of byPath) {
     out.push("<details>", `<summary>${escapeHtml(path)} (${list.length})</summary><blockquote>`, "");
     list.sort((a, b) => a.line - b.line).forEach((f, i) => {
@@ -742,7 +806,7 @@ function renderCarried(carried: LedgerEntry[], ref?: ReviewLinkRef): string[] {
   ];
   for (const e of rows.slice(0, 25)) {
     const where = locationLinkRaw(e.path, e.line, ref);
-    const repeat = e.timesReported > 1 ? ` <sub>raised ${e.timesReported} times</sub>` : "";
+    const repeat = e.timesReported > 1 ? ` <sub>(${e.timesReported} reviews)</sub>` : "";
     out.push(
       `| ${SEVERITY_BADGE[toSeverity(e.severity)]} | ${cell(e.title)}${repeat} | ${where} | ${commitLink(e.firstSeenSha, ref)} |`,
     );
@@ -750,7 +814,7 @@ function renderCarried(carried: LedgerEntry[], ref?: ReviewLinkRef): string[] {
   if (rows.length > 25) out.push(`| | _and ${rows.length - 25} more_ | | |`);
   out.push(
     "",
-    "<sub>Each was checked against the current code: the problem is still there, or the code it points at has not changed. Comment <code>@cavixcode resolve</code> to dismiss them all.</sub>",
+    "<sub>Raised by an earlier review and re-checked in this one: the code it points at has not been fixed. Fix it, or comment <code>@cavixcode resolve</code> to dismiss every open finding.</sub>",
     "",
     "</blockquote></details>",
   );
@@ -760,7 +824,12 @@ function renderCarried(carried: LedgerEntry[], ref?: ReviewLinkRef): string[] {
 function renderResolved(resolved: LedgerEntry[], ref: ReviewLinkRef | undefined, sha: string): string[] {
   const out: string[] = ["<details>", `<summary>✅ Resolved since the last review (${resolved.length})</summary><blockquote>`, ""];
   for (const e of resolved.slice(0, 30)) {
-    const how = e.resolution === "reverted" ? "file removed" : "fixed";
+    const how =
+      e.resolution === "reverted"
+        ? "file removed"
+        : e.resolution === "withdrawn"
+          ? "withdrawn: Cavix re-checked it and no longer stands by it"
+          : "fixed";
     out.push(`- ~~${cell(e.title)}~~ in \`${e.path}\` (${how})`);
   }
   if (resolved.length > 30) out.push(`- and ${resolved.length - 30} more`);
@@ -892,6 +961,9 @@ function renderReviewDetails(result: ReviewResult, files: DiffFile[], opts: Post
   if (verified > 0) verification.push(`${verified} reproduced by running the code in a sandbox`);
   if (opts.refutedCount && opts.refutedCount > 0) {
     verification.push(`${plural(opts.refutedCount, "candidate finding")} dropped after checking ${opts.refutedCount === 1 ? "it" : "them"} against the code`);
+  }
+  if (opts.unconfirmedCount && opts.unconfirmedCount > 0) {
+    verification.push(`${plural(opts.unconfirmedCount, "candidate finding")} left out because the code could not confirm ${opts.unconfirmedCount === 1 ? "it" : "them"}`);
   }
   if (opts.suppressedCount && opts.suppressedCount > 0) {
     verification.push(`${plural(opts.suppressedCount, "finding")} suppressed after the sandbox could not reproduce ${opts.suppressedCount === 1 ? "it" : "them"}`);

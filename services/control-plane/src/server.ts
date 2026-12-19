@@ -161,7 +161,12 @@ export function createControlPlane(store: Store, options: ControlPlaneOptions = 
     try {
       await route(store, req, res, options);
     } catch (err) {
-      sendJson(res, 500, { error: (err as Error).message });
+      // A body the client got wrong is the client's error, not ours: a 500
+      // for malformed JSON sends the caller retrying something that will
+      // never succeed, and counts as a server fault in the metrics.
+      const status = err instanceof BodyError ? err.status : 500;
+      if (res.headersSent) return void res.end();
+      sendJson(res, status, { error: (err as Error).message });
     }
   });
 }
@@ -2025,22 +2030,50 @@ async function serveStatic(res: http.ServerResponse, urlPath: string): Promise<v
 // helpers
 // ---------------------------------------------------------------------------
 
+/** A request body the client sent wrong. Answered with its status, never a 500. */
+class BodyError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let data = "";
+    let done = false;
     req.on("data", (c) => {
+      if (done) return;
       data += c;
-      if (data.length > 5_000_000) reject(new Error("body too large"));
-    });
-    req.on("end", () => {
-      if (!data.trim()) return resolve({});
-      try {
-        resolve(JSON.parse(data));
-      } catch {
-        reject(new Error("invalid JSON body"));
+      if (data.length > 5_000_000) {
+        // Stop reading, rather than rejecting and then buffering the rest.
+        done = true;
+        req.pause();
+        reject(new BodyError("body too large", 413));
       }
     });
-    req.on("error", reject);
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      if (!data.trim()) return resolve({});
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(data);
+      } catch {
+        return reject(new BodyError("invalid JSON body", 400));
+      }
+      // `null`, an array or a bare string is valid JSON and not a body any route
+      // can read fields off: `body.email` on null is a TypeError and a 500.
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return reject(new BodyError("the request body must be a JSON object", 400));
+      }
+      resolve(parsed as Record<string, unknown>);
+    });
+    req.on("error", (e) => {
+      done = true;
+      reject(e);
+    });
   });
 }
 

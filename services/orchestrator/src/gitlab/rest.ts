@@ -1,9 +1,12 @@
+import { timedFetch } from "../http.ts";
 import {
   INLINE_MARKER,
   REVIEW_MARKER,
+  unanchoredComment,
   type AuthIdentity,
   type CheckRunInput,
   type DiffLimitation,
+  type InlineComment,
   type OwnReview,
   type PlatformCapabilities,
   type PostedReview,
@@ -132,7 +135,7 @@ export class RestGitLabClient implements ReviewPlatform {
     this.root = (opts.baseUrl ?? "https://gitlab.com").replace(/\/$/, "");
     this.api = `${this.root}/api/v4`;
     this.webUrl = this.root;
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);
     this.logger = opts.logger;
   }
 
@@ -318,34 +321,48 @@ export class RestGitLabClient implements ReviewPlatform {
     }
 
     let posted = 0;
-    if (refs) {
-      for (const c of review.comments) {
-        try {
-          await this.post(ref, `/projects/${project}/merge_requests/${ref.number}/discussions`, {
-            body: c.body,
-            position: {
-              position_type: "text",
-              new_path: c.path,
-              old_path: c.path,
-              new_line: c.line,
-              base_sha: refs.base_sha,
-              head_sha: refs.head_sha,
-              start_sha: refs.start_sha,
-            },
-          });
-          posted++;
-        } catch {
-          // An anchor GitLab will not accept (the line moved, the file is
-          // binary, the diff is stale). The finding is already in the summary
-          // body, so this costs a convenience and never the finding itself.
-        }
+    const refused: InlineComment[] = [];
+    for (const c of review.comments) {
+      if (!refs) {
+        refused.push(c);
+        continue;
       }
+      try {
+        const anchored = await this.post(ref, `/projects/${project}/merge_requests/${ref.number}/discussions`, {
+          body: c.body,
+          position: {
+            position_type: "text",
+            new_path: c.path,
+            old_path: c.path,
+            new_line: c.line,
+            base_sha: refs.base_sha,
+            head_sha: refs.head_sha,
+            start_sha: refs.start_sha,
+          },
+        });
+        // A 404 comes back as null rather than an error: the host does not
+        // know that file or line, which is a refusal like any other.
+        if (!anchored) throw new Error("anchor not found");
+        posted++;
+      } catch {
+        // An anchor GitLab will not accept (the line moved, the file is
+        // binary, the diff is stale). Collected, and posted below.
+        refused.push(c);
+      }
+    }
+
+    if (refused.length > 0) {
+      // The summary does not repeat inline findings, so a refused anchor is
+      // posted as a note of its own rather than lost.
+      await this.post(ref, `/projects/${project}/merge_requests/${ref.number}/notes`, {
+        body: unanchoredComment(refused),
+      }).catch(() => undefined);
     }
 
     if (posted < review.comments.length) {
       // Reported, not stored. A count on the instance would be shared by every
       // review this orchestrator runs at once and would name the wrong one.
-      this.logger?.info("gitlab refused some inline anchors; the findings are still in the summary", {
+      this.logger?.info("gitlab refused some inline anchors; posted them as a follow-up note", {
         repo: `${ref.owner}/${ref.repo}`,
         mr: ref.number,
         wanted: review.comments.length,

@@ -1,8 +1,10 @@
+import { timedFetch } from "../http.ts";
 import {
   CHECK_NAME,
   FULL_CAPABILITIES,
   INLINE_MARKER,
   REVIEW_MARKER,
+  SUPERSEDED_MARKER,
   type AuthIdentity,
   type CheckRunInput,
   type DiffLimitation,
@@ -69,7 +71,7 @@ export class RestGitHubClient implements ReviewPlatform {
     this.tokens = opts.tokens;
     this.baseUrl = opts.baseUrl ?? "https://api.github.com";
     this.webUrl = webRootFrom(this.baseUrl);
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);
     this.userAgent = opts.userAgent ?? "cavix-orchestrator";
   }
 
@@ -330,7 +332,28 @@ export class RestGitHubClient implements ReviewPlatform {
     const data = (await res.json()) as Array<{ id: number; state?: string; body?: string; commit_id?: string }>;
     return data
       .filter((r) => (r.body ?? "").includes(REVIEW_MARKER))
-      .map((r) => ({ id: r.id, state: r.state ?? "", ...(r.commit_id ? { commitId: r.commit_id } : {}) }));
+      .map((r) => ({
+        id: r.id,
+        state: r.state ?? "",
+        ...(r.commit_id ? { commitId: r.commit_id } : {}),
+        ...((r.body ?? "").includes(SUPERSEDED_MARKER) ? { superseded: true } : {}),
+      }));
+  }
+
+  async updateReviewBody(ref: PullRef, reviewId: number, body: string): Promise<void> {
+    const url = `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/reviews/${reviewId}`;
+    const res = await this.fetchImpl(url, {
+      method: "PUT",
+      headers: {
+        ...(await this.headers(ref, "application/vnd.github+json")),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ body }),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(`github: update review HTTP ${res.status} ${res.statusText}: ${detail.slice(0, 200)}`);
+    }
   }
 
   /**

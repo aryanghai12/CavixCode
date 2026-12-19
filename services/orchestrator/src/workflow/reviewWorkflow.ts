@@ -8,7 +8,7 @@ import {
   type Severity,
 } from "@cavix/core";
 import type { ReviewPlatform, PostedReview, PullMeta, PullRef } from "../github/client.ts";
-import { CHECK_NAME, refFromJob } from "../github/client.ts";
+import { CHECK_NAME, REVIEW_MARKER, refFromJob, SUPERSEDED_MARKER } from "../github/client.ts";
 import type { Reviewer } from "../reviewer/reviewer.ts";
 import {
   buildCheckOutput,
@@ -28,6 +28,7 @@ import type { VerifyStep } from "../verify/verify.ts";
 import { preMergeUnavailable, runPreMergeChecks, type PreMergeResult } from "../policy/preMerge.ts";
 import { changedPaths, fetchSources, MAX_SOURCE_FILES } from "../sources.ts";
 import {
+  ALL_SECTIONS,
   DEFAULT_REVIEW_CONFIG,
   type OrgReviewConfig,
   type ReviewConfigFetcher,
@@ -59,6 +60,7 @@ import {
   type LedgerEntry,
 } from "@cavix/review-session";
 import type { LedgerClient } from "../report/ledger.ts";
+import { refutedEntries, rescannableRule, staleScannerEntries } from "./withdraw.ts";
 import type { RunClient } from "../report/runs.ts";
 import { makeRetentionCollector } from "../verify/retention.ts";
 import type { DeepReviewResult, DeepReviewStep } from "../pipeline/deepReview.ts";
@@ -1035,6 +1037,7 @@ export async function runReview(
   // where most false positives die: the guard two lines up, the placeholder
   // that is not a secret, the caller that already handles the error.
   let refutedCount = 0;
+  let unconfirmedCount = 0;
   if (result.findings.length > 0) {
     const missing = [...new Set(result.findings.map((f) => f.path))];
     await files.many(missing, MAX_SOURCE_FILES * 2);
@@ -1048,6 +1051,16 @@ export async function runReview(
     });
     result = { ...result, findings: judged.findings, costUsd: result.costUsd + judged.costUsd };
     refutedCount = judged.rejected.length;
+    unconfirmedCount = judged.unconfirmed.length;
+    for (const u of judged.unconfirmed) {
+      log.info("finding left out: the judge could not confirm it from the code", {
+        ...base,
+        path: u.finding.path,
+        line: u.finding.line,
+        title: u.finding.title,
+        reason: u.reason,
+      });
+    }
     if (!judged.judged) {
       metrics.stageFailed("grounding");
       log.error("grounding judge could not run; posting adjudicated findings unjudged", base);
@@ -1301,7 +1314,7 @@ export async function runReview(
             deltaDiff: deltaForCheck,
             ...modelOverride,
           });
-          resolutionCost = checked.costUsd;
+          resolutionCost += checked.costUsd;
           verdicts = new Map([...checked.verdicts].map(([fp, v]) => [fp, v.status]));
           log.info("checked earlier findings against the current code", {
             ...base,
@@ -1319,12 +1332,52 @@ export async function runReview(
         }
       }
 
+      // Then withdrawal: every open finding this review did not raise is asked
+      // the question a fresh finding is asked, by today's scanners and today's
+      // judge. Without this a false positive an older version raised is carried
+      // forever in a file nobody edits, and it holds the merge. See withdraw.ts.
+      const withdrawn = new Set<string>();
+      const unraised = openEntries(state.ledger).filter((e) => !raisedNow.has(e.fingerprint));
+      if (unraised.length > 0) {
+        try {
+          await files.many([...new Set(unraised.map((e) => e.path))], MAX_SOURCE_FILES * 2);
+          for (const fp of await staleScannerEntries(unraised, (path) => files.peek(path), diff)) withdrawn.add(fp);
+          const rejudge = unraised.filter((e) => !withdrawn.has(e.fingerprint) && rescannableRule(e) === null);
+          if (rejudge.length > 0) {
+            const refuted = await refutedEntries(rejudge, deps.reviewer, {
+              org,
+              title: job.title,
+              diff,
+              fileContent: (path) => files.peek(path),
+              ...modelOverride,
+            });
+            resolutionCost += refuted.costUsd;
+            for (const fp of refuted.withdrawn) withdrawn.add(fp);
+          }
+          if (withdrawn.size > 0) {
+            log.info("withdrew earlier findings the current checks no longer support", {
+              ...base,
+              withdrawn: withdrawn.size,
+              titles: unraised.filter((e) => withdrawn.has(e.fingerprint)).map((e) => e.title),
+            });
+          }
+        } catch (err) {
+          // Withdrawal only ever removes noise. Failing it leaves the ledger
+          // exactly as conservative as it was before this step existed.
+          log.info("could not re-check earlier findings; carrying them unchanged", {
+            ...base,
+            err: (err as Error).message,
+          });
+        }
+      }
+
       const folded = reconcile({
         prior: state.ledger,
         findings: result.findings,
         diff,
         headSha: ref.headSha,
         ...(verdicts ? { verdicts } : {}),
+        ...(withdrawn.size > 0 ? { withdrawn } : {}),
         // The history, so a REBASE is not mistaken for the author fixing
         // everything. After a rebase every hunk differs because the base moved,
         // so on file digests alone every open finding clears at once without a
@@ -1567,6 +1620,7 @@ export async function runReview(
     ref: linkRef,
     includeSummary: !descriptionUpdated && !walkthroughPosted && summaryHasContent,
     refutedCount,
+    ...(unconfirmedCount > 0 ? { unconfirmedCount } : {}),
     ...(filtered.dropped.length > 0 ? { excludedFiles: filtered.dropped } : {}),
     ...(walkthroughUrl ? { walkthroughUrl } : {}),
     suppressedCount,
@@ -1716,7 +1770,28 @@ export async function runReview(
     }
   }
 
-  const posted = await deps.github.postReview(ref, submission);
+  let posted: PostedReview;
+  try {
+    posted = await deps.github.postReview(ref, submission);
+  } catch (err) {
+    // One anchor the host will not take (a line that moved, a range it reads
+    // differently) rejects the WHOLE review on GitHub: a 422 and nothing on the
+    // page. Post the same review with every finding in the body instead. A
+    // review without inline comments is a worse review; no review at all is
+    // the failure this exists to prevent.
+    if (submission.comments.length === 0) throw err;
+    log.error("the host refused the review's inline comments; posting every finding in the body", {
+      ...base,
+      inline: submission.comments.length,
+      err: (err as Error).message,
+    });
+    const flat = buildReviewSubmission(result, diff, {
+      ...posterOpts,
+      sections: { ...(posterOpts.sections ?? ALL_SECTIONS), inlineFindings: false },
+    });
+    posted = await deps.github.postReview(ref, flat.submission);
+  }
+  await collapseSuperseded(deps, ref, posted, log);
   log.info("review posted", {
     ...base,
     review_id: posted.id,
@@ -2083,6 +2158,52 @@ async function sayDeferred(deps: ReviewWorkflowDeps, job: ReviewJob, ref: PullRe
  * Every failure here is swallowed. Tidying up is worth less than the review that
  * follows it.
  */
+/**
+ * Collapse every earlier Cavix review on this pull request to one line that
+ * points at the review just posted.
+ *
+ * Each review restates everything still open, so the latest one is the whole
+ * story and the ones before it are a stack of near-identical comments that
+ * disagree with it about what is open. Run only AFTER the new review is on the
+ * page, so a failed post never leaves the pull request with nothing to read.
+ * Best-effort: a review that cannot be edited stays as it was.
+ */
+async function collapseSuperseded(
+  deps: ReviewWorkflowDeps,
+  ref: PullRef,
+  posted: PostedReview,
+  log: WorkflowLogger,
+): Promise<void> {
+  if (!deps.github.updateReviewBody) return;
+  try {
+    const earlier = (await deps.github.listOwnReviews(ref)).filter((r) => r.id !== posted.id && !r.superseded);
+    const link = posted.htmlUrl ? `[a newer Cavix review](${posted.htmlUrl})` : "a newer Cavix review";
+    const body = [REVIEW_MARKER, SUPERSEDED_MARKER, `_Superseded by ${link}, which lists everything still open._`].join("\n");
+    let collapsed = 0;
+    for (const r of earlier) {
+      try {
+        await deps.github.updateReviewBody(ref, r.id, body);
+        collapsed++;
+      } catch {
+        // One review that cannot be edited is clutter, not a wrong verdict.
+      }
+    }
+    if (collapsed > 0) {
+      log.info("collapsed earlier reviews the new one supersedes", {
+        repo: `${ref.owner}/${ref.repo}`,
+        pr: ref.number,
+        collapsed,
+      });
+    }
+  } catch (err) {
+    log.info("could not collapse earlier reviews (continuing)", {
+      repo: `${ref.owner}/${ref.repo}`,
+      pr: ref.number,
+      err: (err as Error).message,
+    });
+  }
+}
+
 async function clearPrevious(deps: ReviewWorkflowDeps, ref: PullRef, log: WorkflowLogger): Promise<void> {
   try {
     const mine = await deps.github.listOwnReviews(ref);

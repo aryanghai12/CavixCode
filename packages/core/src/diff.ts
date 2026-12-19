@@ -246,6 +246,37 @@ export function commentableLines(files: DiffFile[]): Map<string, Set<number>> {
   return out;
 }
 
+/** Where a new-side line sits in the diff: which hunk, and whether it was added. */
+export interface AnchorLine {
+  hunk: number;
+  added: boolean;
+}
+
+/**
+ * Every line on the NEW side of a hunk, added or context, keyed by path.
+ *
+ * This is what an inline comment can hang on. GitHub accepts a review comment
+ * on any right-side line the diff shows, not only on added lines, and a finding
+ * about the guard two lines above a change belongs on that guard, not in a
+ * fold at the bottom of the review labelled "outside the diff". Hosts that
+ * only take added lines narrow this with `added`.
+ */
+export function anchorLines(files: DiffFile[]): Map<string, Map<number, AnchorLine>> {
+  const out = new Map<string, Map<number, AnchorLine>>();
+  for (const f of files) {
+    if (f.deleted) continue;
+    const lines = new Map<number, AnchorLine>();
+    f.hunks.forEach((h, hunk) => {
+      for (const l of h.lines) {
+        if (l.newLineNo === undefined || l.kind === "del") continue;
+        lines.set(l.newLineNo, { hunk, added: l.kind === "add" });
+      }
+    });
+    out.set(f.path, lines);
+  }
+  return out;
+}
+
 /**
  * The diff as a MODEL should read it: one block per file, every line carrying
  * its new-file line number.
