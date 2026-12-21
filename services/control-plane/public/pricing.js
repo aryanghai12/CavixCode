@@ -15,7 +15,7 @@ window.CAVIX_PRICING = {
       blurb: "For public repositories.",
       features: [
         "Unlimited public repos",
-        "Around 50 private reviews a month",
+        "Up to 25 reviews a day",
         "The full 13 stage verification pass",
         "Commands and chat in the PR",
         "Community support",

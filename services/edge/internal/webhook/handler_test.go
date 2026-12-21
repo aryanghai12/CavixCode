@@ -154,3 +154,18 @@ func TestHandler_MethodNotAllowed(t *testing.T) {
 		t.Fatalf("GET should be 405, got %d", rec.Code)
 	}
 }
+
+// The whole point of answering 500 is that a redelivery saves the job. It cannot
+// if the failed attempt is remembered as done.
+func TestHandler_RedeliveryAfterAFailedEnqueueIsAccepted(t *testing.T) {
+	q := queue.NewFakeProducer()
+	q.FailWith = errors.New("broker down")
+	h := newTestHandler(q)
+	body := prEvent("opened", "head123")
+	post(t, h, "pull_request", "d1", body)
+	q.FailWith = nil
+	rec := post(t, h, "pull_request", "d2", body)
+	if !strings.Contains(rec.Body.String(), "queued") || q.Len() != 1 {
+		t.Fatalf("redelivery dropped: %s, queued %d", rec.Body.String(), q.Len())
+	}
+}

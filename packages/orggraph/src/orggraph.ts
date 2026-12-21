@@ -59,6 +59,15 @@ export class OrgGraph {
     return g;
   }
 
+  /** Take one repository's part from another graph and keep the rest of this one. */
+  withRepo(repo: string, from: OrgGraph): this {
+    this.providers = [...this.providers.filter((p) => p.repo !== repo), ...from.providers.filter((p) => p.repo === repo)];
+    const refs = from.consumerRefs.get(repo);
+    if (refs) this.consumerRefs.set(repo, refs);
+    else this.consumerRefs.delete(repo);
+    return this;
+  }
+
   /** Repositories this graph has ingested at least once. */
   indexedRepos(): string[] {
     return [...this.consumerRefs.keys()];

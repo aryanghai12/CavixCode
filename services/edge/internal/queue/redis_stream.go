@@ -3,6 +3,7 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -18,9 +19,15 @@ import (
 // Why a Stream and not a list: a consumer group gives the orchestrator
 // at-least-once delivery with explicit acks and a pending-entries list, so a
 // crash mid-review re-delivers the job instead of losing it.
+//
+// The connection is reopened when it breaks. Managed Redis closes idle
+// connections as a matter of course, and a producer holding one dead socket for
+// the life of the process refuses every webhook from that moment on.
 type RedisStreamProducer struct {
-	mu      sync.Mutex // RESP client is single-connection; serialize XADDs
-	client  *resp.Client
+	mu      sync.Mutex   // RESP client is single-connection; serialize XADDs
+	client  *resp.Client // nil when the last one broke and none has been opened since
+	addr    string
+	opts    resp.Options
 	stream  string
 	timeout time.Duration
 }
@@ -40,7 +47,7 @@ func NewRedisStreamProducerWithOptions(addr, stream string, opts resp.Options) (
 	if timeout == 0 {
 		timeout = 3 * time.Second
 	}
-	return &RedisStreamProducer{client: c, stream: stream, timeout: timeout}, nil
+	return &RedisStreamProducer{client: c, addr: addr, opts: opts, stream: stream, timeout: timeout}, nil
 }
 
 // Enqueue serializes job to JSON and XADDs it. Returns the stream entry ID.
@@ -52,13 +59,41 @@ func (p *RedisStreamProducer) Enqueue(ctx context.Context, job canonical.ReviewJ
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	// Bound the round trip by the smaller of the context deadline and timeout so
-	// a slow Redis can't blow the edge's <100ms ACK budget.
+	// Twice at most: once on the connection already open, and once on a fresh one
+	// if that turned out to be dead. The usual death is an idle close, which only
+	// shows itself on the next command.
+	id, err := p.add(ctx, payload)
+	var refused *resp.ServerError
+	if err == nil || errors.As(err, &refused) || ctx.Err() != nil {
+		return id, err
+	}
+	return p.add(ctx, payload)
+}
+
+// add runs one XADD, opening a connection first if there is none. Any failure
+// that is not a reply from Redis drops the connection: it is no longer known to
+// be in step.
+func (p *RedisStreamProducer) add(ctx context.Context, payload []byte) (string, error) {
+	// Bounded by the smaller of the context deadline and the timeout, so a slow
+	// Redis cannot hold a webhook open.
 	deadline := time.Now().Add(p.timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
+	if p.client == nil {
+		opts := p.opts
+		opts.Timeout = time.Until(deadline)
+		if opts.Timeout <= 0 {
+			return "", context.DeadlineExceeded
+		}
+		c, err := resp.DialWithOptions(p.addr, opts)
+		if err != nil {
+			return "", err
+		}
+		p.client = c
+	}
 	if err := p.client.SetDeadline(deadline); err != nil {
+		p.drop()
 		return "", err
 	}
 
@@ -71,13 +106,25 @@ func (p *RedisStreamProducer) Enqueue(ctx context.Context, job canonical.ReviewJ
 	// in whole macro-nodes, which keeps XADD O(1).
 	reply, err := p.client.Do("XADD", p.stream, "MAXLEN", "~", streamMaxLen, "*", "job", string(payload))
 	if err != nil {
+		var refused *resp.ServerError
+		if !errors.As(err, &refused) {
+			p.drop()
+		}
 		return "", fmt.Errorf("xadd to %s: %w", p.stream, err)
 	}
 	id, ok := reply.(string)
 	if !ok {
+		p.drop()
 		return "", fmt.Errorf("xadd: unexpected reply type %T", reply)
 	}
 	return id, nil
+}
+
+func (p *RedisStreamProducer) drop() {
+	if p.client != nil {
+		_ = p.client.Close()
+		p.client = nil
+	}
 }
 
 // streamMaxLen bounds the stream. Far above any realistic backlog: at 10k the
@@ -88,5 +135,8 @@ const streamMaxLen = "10000"
 func (p *RedisStreamProducer) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.client == nil {
+		return nil
+	}
 	return p.client.Close()
 }

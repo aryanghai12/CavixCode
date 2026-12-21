@@ -59,7 +59,7 @@ func main() {
 	}
 	if cfg.BitbucketSecret != "" {
 		handler = handler.WithBitbucket(cfg.BitbucketSecret)
-		log.Info("bitbucket ingestion enabled on /webhook")
+		log.Info("bitbucket ingestion enabled on /webhook", "covers", "cloud and data center")
 	}
 	if cfg.AzureSecret != "" {
 		handler = handler.WithAzure(cfg.AzureSecret)
@@ -71,7 +71,7 @@ func main() {
 	// GitHub App installation lifecycle. This is how Cavix learns what it is
 	// allowed to READ, and without it repository access is only ever discovered
 	// by polling the next time somebody opens the dashboard.
-	if sink := webhook.NewControlPlaneSink(cfg.ControlPlaneURL, cfg.InternalToken, 3*time.Second); sink != nil {
+	if sink := webhook.NewControlPlaneSink(cfg.ControlPlaneURL, cfg.InternalToken, 60*time.Second, log); sink != nil {
 		handler = handler.WithInstallations(sink)
 		log.Info("installation lifecycle forwarding enabled", "control_plane", cfg.ControlPlaneURL)
 	} else {

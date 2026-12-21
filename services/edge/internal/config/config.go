@@ -75,18 +75,24 @@ func Load() (Config, error) {
 
 	// Redis: prefer a full URL (managed Redis), else discrete host:port + auth vars.
 	if redisURL := firstNonEmpty(os.Getenv("CAVIX_REDIS_URL"), os.Getenv("REDIS_URL")); redisURL != "" {
-		if u, err := url.Parse(redisURL); err == nil {
-			port := u.Port()
-			if port == "" {
-				port = "6379"
-			}
-			c.RedisAddr = net.JoinHostPort(u.Hostname(), port)
-			c.RedisUsername = u.User.Username()
-			if pw, ok := u.User.Password(); ok {
-				c.RedisPassword = pw
-			}
-			c.RedisTLS = u.Scheme == "rediss"
+		u, err := url.Parse(redisURL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "redis" && u.Scheme != "rediss") {
+			// Refuse to start. Carrying on left the address empty, which selects the
+			// in-memory queue: every webhook was acknowledged and no review ever ran.
+			// The value itself is never printed, because it holds the password.
+			return Config{}, errors.New("CAVIX_REDIS_URL is set but is not a redis:// or rediss:// URL " +
+				"(a password with special characters has to be percent-encoded)")
 		}
+		port := u.Port()
+		if port == "" {
+			port = "6379"
+		}
+		c.RedisAddr = net.JoinHostPort(u.Hostname(), port)
+		c.RedisUsername = u.User.Username()
+		if pw, ok := u.User.Password(); ok {
+			c.RedisPassword = pw
+		}
+		c.RedisTLS = u.Scheme == "rediss"
 	} else {
 		c.RedisAddr = os.Getenv("CAVIX_REDIS_ADDR")
 		c.RedisUsername = os.Getenv("CAVIX_REDIS_USERNAME")

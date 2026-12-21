@@ -1,7 +1,6 @@
 package webhook
 
 import (
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -184,7 +183,7 @@ func NormalizeAzurePullRequest(body []byte, deliveryID string) (canonical.Review
 		EnqueuedAt:     time.Now().UTC().Format(time.RFC3339),
 		Trigger:        canonical.TriggerPullRequest,
 	}
-	job.IdempotencyKey = azureKey(job)
+	job.IdempotencyKey = headKey(job, changeEvent, ev.Resource.IsDraft)
 	return job, nil
 }
 
@@ -220,13 +219,4 @@ func azureOrgFromBaseURL(baseURL string) string {
 		}
 	}
 	return ""
-}
-
-// azureKey fingerprints the logical unit of work. Like the Bitbucket key it
-// folds in the repository FULL NAME rather than a numeric id, because Azure
-// repository ids are GUIDs and RepoID is 0 here.
-func azureKey(j canonical.ReviewJob) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "%s|%d|%s|%s", j.Repo, j.PRNumber, j.Action, j.HeadSHA)
-	return fmt.Sprintf("%x", h.Sum(nil))
 }

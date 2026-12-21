@@ -12,10 +12,18 @@ import { demoEnabled } from "./github.ts";
 // Secrets come from env in production; dev falls back to a fixed key so the site
 // "just runs". NEVER ship the dev fallback to a real deployment — set the two vars.
 
-const SESSION_SECRET = process.env.CAVIX_SESSION_SECRET ?? "dev-insecure-session-secret-change-me";
+//
+// The session fallback is for a laptop only. On anything else a missing secret
+// becomes a random one: people are signed out when the process restarts, which is
+// a nuisance, instead of anybody who has read this file being able to sign
+// themselves in as anyone. `||`, because an unset variable in a compose file
+// arrives as an empty string, and an empty key is as public as this one.
+const SESSION_SECRET =
+  process.env.CAVIX_SESSION_SECRET ||
+  (demoEnabled() ? "dev-insecure-session-secret-change-me" : randomBytes(32).toString("hex"));
 const SECRET_KEY = deriveKey(process.env.CAVIX_SECRET_KEY ?? "dev-insecure-encryption-secret-change-me");
 const SESSION_COOKIE = "cavix_session";
-const SESSION_TTL_MS = 30 * 24 * 3600_000; // 30 days
+export const SESSION_TTL_MS = 30 * 24 * 3600_000; // 30 days
 
 // ---------- passwords ----------
 
@@ -100,6 +108,12 @@ export function sessionFromRequest(req: http.IncomingMessage): SessionPayload | 
   return verifySession(cookies[SESSION_COOKIE]);
 }
 
+/** Whether an address is named in `CAVIX_ADMIN_EMAILS`. */
+export function isReservedAdminEmail(email: string): boolean {
+  const configured = (process.env.CAVIX_ADMIN_EMAILS ?? "").split(",").map((e) => e.trim().toLowerCase());
+  return email.trim() !== "" && configured.includes(email.trim().toLowerCase());
+}
+
 /**
  * Whether this person is a platform admin (founder / core team). Anyone who is
  * can manage every org on the deployment: tier, trial, review limits, suspend.
@@ -160,7 +174,14 @@ export function parseCookies(header: string | undefined): Record<string, string>
   for (const part of header.split(";")) {
     const i = part.indexOf("=");
     if (i < 0) continue;
-    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    const raw = part.slice(i + 1).trim();
+    // A cookie set by something else on this domain may hold a bare "%". That is
+    // not a reason to answer 500 to everything the browser asks for.
+    try {
+      out[part.slice(0, i).trim()] = decodeURIComponent(raw);
+    } catch {
+      out[part.slice(0, i).trim()] = raw;
+    }
   }
   return out;
 }

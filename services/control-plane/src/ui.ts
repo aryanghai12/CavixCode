@@ -9,7 +9,7 @@ export function renderDashboardHtml(reviews: ReviewRecord[]): string {
       const findings = r.findings
         .map((f) => {
           const badge = f.immutable ? "⬢ policy" : f.source;
-          const decided = f.decision ? `<em>${f.decision.state} by ${f.decision.user}</em>` : "";
+          const decided = f.decision ? `<em>${esc(f.decision.state)} by ${esc(f.decision.user)}</em>` : "";
           return `<li data-fid="${f.id}">
             <b>${esc(f.severity)}</b> · ${esc(badge)} · ${esc(f.path)}:${f.line} — ${esc(f.title)}
             <button onclick="decide('${f.id}','accepted')">Accept</button>
@@ -38,5 +38,5 @@ async function decide(id, state){
 }
 
 function esc(s: string): string {
-  return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }

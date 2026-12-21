@@ -141,7 +141,11 @@ func NormalizeGitLabMergeRequest(body []byte, deliveryID string) (canonical.Revi
 		EnqueuedAt:     time.Now().UTC().Format(time.RFC3339),
 		Trigger:        canonical.TriggerPullRequest,
 	}
-	job.IdempotencyKey = idempotencyKey(job)
+	class := changeEvent
+	if ev.ObjectAttributes.Action == "reopen" {
+		class = "reopen"
+	}
+	job.IdempotencyKey = headKey(job, class, ev.ObjectAttributes.Draft || ev.ObjectAttributes.WorkInProgress)
 	return job, nil
 }
 
@@ -159,6 +163,7 @@ type gitlabNoteEvent struct {
 	ObjectAttributes struct {
 		ID           int64  `json:"id"`
 		Note         string `json:"note"`
+		System       bool   `json:"system"`
 		NoteableType string `json:"noteable_type"`
 	} `json:"object_attributes"`
 	MergeRequest struct {
@@ -183,6 +188,14 @@ func NormalizeGitLabNote(body []byte, deliveryID, botHandle string) (canonical.R
 		return canonical.ReviewJob{}, ErrNotTrigger
 	}
 	if ev.MergeRequest.IID == 0 || ev.Project.PathWithNamespace == "" {
+		return canonical.ReviewJob{}, ErrNotTrigger
+	}
+	// Never react to Cavix's own notes. GitLab does not say an author is a bot,
+	// and the bot's own token CAN push, so the orchestrator would authorize it:
+	// a status note that mentions a command would otherwise answer itself for
+	// ever. Every comment Cavix posts carries its marker, so the marker is the
+	// test. System notes ("changed the description") are nobody typing.
+	if ev.ObjectAttributes.System || IsOwnComment(ev.ObjectAttributes.Note) {
 		return canonical.ReviewJob{}, ErrNotTrigger
 	}
 	parsed, ok := ParseCommand(ev.ObjectAttributes.Note, botHandle)

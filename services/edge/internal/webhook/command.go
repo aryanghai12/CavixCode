@@ -62,6 +62,9 @@ func SplitHandles(setting string) []string {
 }
 
 // ParseCommand finds "@<handle> <command> [args]" in a comment body.
+// Quoted lines ("> ...") and fenced code are skipped: replying to somebody's
+// "@cavixcode review" by quoting it is not asking for another one.
+//
 // Rules: a recognized command → that command; a mention followed by other text →
 // "ask" (free-text Q&A); a bare mention → "help". Returns ok=false if the bot is
 // not mentioned at all.
@@ -80,15 +83,23 @@ func ParseCommand(body, handle string) (ParsedCommand, bool) {
 	// Match "@handle" or "@handle[bot]" (case-insensitive), then capture the rest
 	// of that line. Alternatives are longest-first, so "@cavixcode review" is not
 	// mis-read as a bare "@cavix" mention.
-	// The handle is followed either by the literal "[bot]" suffix GitHub appends to
-	// App mentions, or by a word boundary. (A trailing "]" is not a word character,
-	// so "\b" alone would reject "@cavixcode[bot] review".)
-	re := regexp.MustCompile(`(?i)@(?:` + strings.Join(alts, "|") + `)(?:\[bot\]|\b)[ \t]*([^\r\n]*)`)
-	m := re.FindStringSubmatch(body)
+	//
+	// Both ends are checked. The character before "@" may not be part of a word,
+	// or "ops@cavix.dev" reads as a question for the bot. The one after the handle
+	// may not continue a name, or "@cavix-labs" and "@cavix/reviewers", which are
+	// other people, do too.
+	re := regexp.MustCompile(`(?i)(?:^|[^\w.@/-])@(?:` + strings.Join(alts, "|") + `)(?:\[bot\])?($|[^\w/-].*$)`)
+	var m []string
+	for _, line := range commandLines(body) {
+		if m = re.FindStringSubmatch(line); m != nil {
+			break
+		}
+	}
 	if m == nil {
 		return ParsedCommand{}, false
 	}
-	rest := strings.TrimSpace(m[1])
+	// "@cavixcode, review" and "@cavixcode: review" are the same instruction.
+	rest := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(m[1]), ",:"))
 	if rest == "" {
 		return ParsedCommand{Name: "help"}, true
 	}
@@ -101,6 +112,36 @@ func ParseCommand(body, handle string) (ParsedCommand, bool) {
 	// Mention + free text that isn't a known command → treat as a question.
 	return ParsedCommand{Name: "ask", Args: rest}, true
 }
+
+// commandLines returns the lines a human wrote as prose: no quotes, no fences.
+func commandLines(body string) []string {
+	var out []string
+	fence := ""
+	for _, line := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if fence != "" {
+			if strings.HasPrefix(t, fence) {
+				fence = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+			fence = t[:3]
+			continue
+		}
+		if strings.HasPrefix(t, ">") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// ownCommentMarker opens the hidden marker on every comment Cavix posts.
+const ownCommentMarker = "<!-- cavix:"
+
+// IsOwnComment reports whether a comment was posted by Cavix itself.
+func IsOwnComment(body string) bool { return strings.Contains(body, ownCommentMarker) }
 
 type issueCommentEvent struct {
 	Action string `json:"action"`
@@ -147,7 +188,9 @@ func NormalizeIssueComment(body []byte, deliveryID, handle string) (canonical.Re
 	}
 	// Never react to our own (or any other bot's) comments: Cavix quotes the
 	// command back in its status comments, which would otherwise loop forever.
-	if strings.EqualFold(ev.Comment.User.Type, "Bot") || strings.HasSuffix(strings.ToLower(ev.Comment.User.Login), "[bot]") {
+	// The marker covers a deployment posting with a personal token, whose comments
+	// come from an ordinary user account.
+	if IsOwnComment(ev.Comment.Body) || strings.EqualFold(ev.Comment.User.Type, "Bot") || strings.HasSuffix(strings.ToLower(ev.Comment.User.Login), "[bot]") {
 		return canonical.ReviewJob{}, ErrNotTrigger
 	}
 	cmd, ok := ParseCommand(ev.Comment.Body, handle)

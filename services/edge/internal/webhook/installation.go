@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -66,11 +67,18 @@ type InstallationEvent struct {
 			Login string `json:"login"`
 			Type  string `json:"type"`
 		} `json:"account"`
-		RepositorySelection string `json:"repository_selection"`
-		SuspendedAt         string `json:"suspended_at"`
-		HTMLURL             string `json:"html_url"`
-		UpdatedAt           string `json:"updated_at"`
+		RepositorySelection string     `json:"repository_selection"`
+		SuspendedAt         githubTime `json:"suspended_at"`
+		HTMLURL             string     `json:"html_url"`
+		UpdatedAt           githubTime `json:"updated_at"`
 	} `json:"installation"`
+	// On an `installation_target` delivery (a renamed account) the account sits at
+	// the top level and `installation` carries nothing but its id.
+	Account struct {
+		ID    int64  `json:"id"`
+		Login string `json:"login"`
+		Type  string `json:"type"`
+	} `json:"account"`
 	Repositories        []RepoRef `json:"repositories"`
 	RepositoriesAdded   []RepoRef `json:"repositories_added"`
 	RepositoriesRemoved []RepoRef `json:"repositories_removed"`
@@ -82,6 +90,32 @@ type InstallationEvent struct {
 	Sender struct {
 		Login string `json:"login"`
 	} `json:"sender"`
+}
+
+// githubTime is a timestamp GitHub writes two ways.
+//
+// Installation payloads carry `updated_at` as a Unix number on some events and an
+// ISO 8601 string, with whatever UTC offset, on others. Declaring it a string
+// made the numeric form a decode error, and the whole delivery was rejected as
+// malformed. Read either, and keep one spelling: these are compared with each
+// other downstream, and "+02:00" does not sort against "Z".
+type githubTime struct{ time.Time }
+
+func (t *githubTime) UnmarshalJSON(raw []byte) error {
+	s := strings.Trim(strings.TrimSpace(string(raw)), `"`)
+	if s == "" || s == "null" {
+		return nil
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		t.Time = time.Unix(n, 0).UTC()
+		return nil
+	}
+	if parsed, err := time.Parse(time.RFC3339, s); err == nil {
+		t.Time = parsed.UTC()
+	}
+	// Anything else is left unset rather than failing the delivery: a timestamp
+	// Cavix cannot read is not a reason to ignore a change in what it may read.
+	return nil
 }
 
 // InstallationChange is what the edge hands on: one normalized, host-neutral
@@ -149,17 +183,25 @@ func NormalizeInstallation(body []byte, deliveryID, event string) (InstallationC
 		selection = "selected"
 	}
 
-	accountType := ev.Installation.Account.Type
+	account := ev.Installation.Account
+	if account.Login == "" {
+		account = ev.Account
+	}
+	accountType := account.Type
 	if accountType != "User" {
 		accountType = "Organization"
 	}
 
-	// GitHub stamps installation.updated_at on most payloads. Where it does not,
-	// arrival time is the best available order, and it is only ever compared
-	// against other timestamps from the same source.
-	updated := strings.TrimSpace(ev.Installation.UpdatedAt)
-	if updated == "" {
-		updated = time.Now().UTC().Format(time.RFC3339)
+	// `created` lists the whole repository set, so it is ordered by GitHub's own
+	// clock and a late copy of it loses to anything newer.
+	//
+	// Everything else is ordered by arrival. GitHub does not promise to move
+	// installation.updated_at when only the repository selection changes, and a
+	// change carrying a timestamp from before the last full refresh would be
+	// thrown away as stale: the customer adds a repository and nothing happens.
+	updated := time.Now().UTC()
+	if ev.Action == string(InstallCreated) && !ev.Installation.UpdatedAt.IsZero() {
+		updated = ev.Installation.UpdatedAt.Time
 	}
 
 	return InstallationChange{
@@ -168,17 +210,17 @@ func NormalizeInstallation(body []byte, deliveryID, event string) (InstallationC
 		Event:               event,
 		Action:              ev.Action,
 		InstallationID:      ev.Installation.ID,
-		AccountLogin:        ev.Installation.Account.Login,
-		AccountID:           ev.Installation.Account.ID,
+		AccountLogin:        account.Login,
+		AccountID:           account.ID,
 		AccountType:         accountType,
 		RepositorySelection: selection,
-		Suspended:           strings.TrimSpace(ev.Installation.SuspendedAt) != "",
+		Suspended:           !ev.Installation.SuspendedAt.IsZero(),
 		HTMLURL:             ev.Installation.HTMLURL,
 		Repositories:        ev.Repositories,
 		Added:               ev.RepositoriesAdded,
 		Removed:             ev.RepositoriesRemoved,
 		PreviousLogin:       ev.Changes.Login.From,
-		UpdatedAt:           updated,
+		UpdatedAt:           updated.Format(time.RFC3339),
 	}, nil
 }
 

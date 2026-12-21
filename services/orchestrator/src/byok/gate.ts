@@ -24,7 +24,7 @@ export interface RepoGateOptions {
   sleepImpl?: (ms: number) => Promise<void>;
 }
 
-export type RepoGate = (fullName: string, pr?: number) => Promise<GateDecision>;
+export type RepoGate = (fullName: string, pr?: number, platform?: string) => Promise<GateDecision>;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -36,17 +36,19 @@ export function makeRepoGate(opts: RepoGateOptions): RepoGate {
   const doFetch = timedFetch(opts.fetchImpl ?? fetch, CONTROL_PLANE_TIMEOUT_MS);
   const doSleep = opts.sleepImpl ?? sleep;
 
-  return async (fullName: string, pr?: number): Promise<GateDecision> => {
+  return async (fullName: string, pr?: number, platform?: string): Promise<GateDecision> => {
     // The pull request number is what lets the control-plane answer the
     // PER-PULL-REQUEST allowance as well as the workspace's daily one, on the
     // same call every review already makes. Omitted (an older caller) means the
     // per-PR check is skipped there rather than guessed at.
     const prQuery = typeof pr === "number" && Number.isFinite(pr) ? `&pr=${pr}` : "";
+    // Which host, because "acme/api" can exist on more than one of them.
+    const hostQuery = platform ? `&platform=${encodeURIComponent(platform)}` : "";
     let lastProblem = "";
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
         const res = await doFetch(
-          `${base}/api/internal/repos/enabled?fullName=${encodeURIComponent(fullName)}${prQuery}`,
+          `${base}/api/internal/repos/enabled?fullName=${encodeURIComponent(fullName)}${prQuery}${hostQuery}`,
           { headers: { authorization: `Bearer ${opts.token}` } },
         );
         if (res.ok) {

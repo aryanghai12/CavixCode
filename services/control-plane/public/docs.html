@@ -8,10 +8,10 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <meta name="theme-color" content="#0C1020">
-<link rel="stylesheet" href="/theme.css?v=51">
-<link rel="stylesheet" href="/site.css?v=51">
-<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=51">
-<link rel="apple-touch-icon" href="/cavix-mark.svg?v=51">
+<link rel="stylesheet" href="/theme.css?v=52">
+<link rel="stylesheet" href="/site.css?v=52">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=52">
+<link rel="apple-touch-icon" href="/cavix-mark.svg?v=52">
 </head>
 <body>
 <div class="aurora" id="aurora" aria-hidden="true">
@@ -23,7 +23,7 @@
 
 <nav class="nav" id="nav">
   <div class="nav-shell">
-    <a href="/" class="logo"><span class="logo-mark"><img src="/cavix-mark.svg?v=51" alt="" aria-hidden="true"></span> Cavix</a>
+    <a href="/" class="logo"><span class="logo-mark"><img src="/cavix-mark.svg?v=52" alt="" aria-hidden="true"></span> Cavix</a>
 
     <div class="nav-links">
       <a href="/#proof">How it works</a>
@@ -91,7 +91,7 @@
     </ol>
     <p>Back in Cavix, toggle the switch next to any repository you want reviewed. Cavix only reviews the ones you turn on, even if GitHub granted it more.</p>
     <ul>
-      <li>The first person to sign up for an organization becomes its <b>owner</b>.</li>
+      <li>The first person to sign up for an organization becomes its <b>owner</b>. Everybody else joins with an <b>invite link</b> from the <b>Team</b> page.</li>
       <li>New GitHub sign-ups start a <b>14-day trial</b> so private repos work immediately.</li>
       <li>Changed your mind? <b>Change repositories</b> on any organization row takes you straight back to GitHub's picker. Adding or removing a repository there shows up in Cavix immediately.</li>
       <li>Installing into an organization you do not own sends a <b>request to an owner</b>. Cavix says so rather than showing you an empty list, so you know it is waiting on somebody rather than broken.</li>
@@ -101,7 +101,8 @@
     <h2 id="firstreview">Your first review</h2>
     <p>Once a repo is connected, open a pull request. Cavix runs its 13-stage pipeline and posts:</p>
     <ul>
-      <li>A <b>PR summary</b> comment (walkthrough, changed-files table, sequence diagram, review-effort estimate).</li>
+      <li>A <b>summary</b> in the pull request description, below whatever the author wrote.</li>
+      <li>A <b>walkthrough</b> comment: what the change does, a table of changed files, a sequence diagram when the change crosses files, and a review-effort estimate.</li>
       <li><b>Inline findings</b> with severity and, for verified bugs, the failing test that proves them.</li>
       <li>A ✓/✗ <b>status check</b> that can gate merges.</li>
     </ul>
@@ -115,7 +116,7 @@
       <li><b>Renamed a file?</b> Its findings follow it, rather than reading as four things fixed and four new problems.</li>
       <li><b>One comment per finding.</b> Push six times and you get one inline comment per problem, not six. A comment disappears when Cavix confirms the problem is fixed.</li>
       <li><b>Push while a review is running</b> and the older one is thrown away instead of posted. Its line numbers belong to a commit that no longer exists.</li>
-      <li>The review opens with <b>Since your last push</b>: what cleared, what is new, what is still open, and how many files were not re-read.</li>
+      <li>The review lists what is <b>new</b>, what is <b>still open</b> from earlier reviews, and what this push <b>resolved</b>.</li>
     </ul>
 
     <h2 id="rules">Teaching Cavix your team's rules</h2>
@@ -141,6 +142,7 @@ A handler that builds SQL cannot be unit-tested without a database.</code></pre>
     <p>Comment on any PR (write access required):</p>
     <pre><code>@cavixcode review     # fresh full review (clears stale comments &amp; cache)
 @cavixcode summary    # regenerate the PR summary
+@cavixcode fix        # open a draft PR applying the suggested fixes
 @cavixcode resolve    # resolve Cavix's own threads
 @cavixcode pause      # stop auto-reviews on this PR
 @cavixcode resume     # re-enable auto-reviews
@@ -159,7 +161,7 @@ A handler that builds SQL cannot be unit-tested without a database.</code></pre>
     </ul>
 
     <h2 id="summary">PR summaries</h2>
-    <p>Every review posts a summary comment to the PR: a plain-English walkthrough, a table of changed files with one-line descriptions, auto-generated labels, linked issues/tickets, an optional sequence diagram, and a 1-5 <b>review-effort</b> estimate. Regenerate any time with <code>@cavixcode summary</code>.</p>
+    <p>Cavix writes a short list of what the change brings into the pull request description, and keeps it up to date in place. The author's own text is never touched. A separate walkthrough comment holds the longer version: a plain-English description, a table of changed files grouped by purpose, an optional sequence diagram, and a 1 to 5 <b>review-effort</b> estimate. Regenerate any time with <code>@cavixcode summary</code>.</p>
 
     <h2 id="tone">Review tone</h2>
     <p>Set how Cavix writes comments in <b>Review settings → Tone</b>:</p>
@@ -172,7 +174,7 @@ A handler that builds SQL cannot be unit-tested without a database.</code></pre>
     </ul>
 
     <h2 id="config">.cavix.yaml config</h2>
-    <p>Commit a <code>.cavix.yaml</code> (or <code>.cavix.json</code>) to your repo root to configure Cavix in code:</p>
+    <p>Commit a <code>.cavix.yaml</code> (or <code>.cavix.json</code>) to your repo root to configure Cavix in code. Whatever it sets overrides the dashboard for that repository, and everything it leaves out keeps the dashboard's value. Cavix reads it from the branch being merged <b>into</b>, so a pull request cannot loosen the rules it is judged by.</p>
     <pre><code>autoReview: true
 reviewDraftPRs: false
 tone: concise
@@ -209,9 +211,9 @@ failOn: [critical]</code></pre>
     <p style="margin-top:40px"><a href="/signup" class="btn btn-primary">Start free →</a> &nbsp; <a href="/" class="btn btn-glass">Back to home</a></p>
   </main>
 </div>
-<script src="/icons.js?v=51"></script>
-<script src="/docs.js?v=51"></script>
-<script src="/motion.js?v=51"></script>
-<script src="/site.js?v=51"></script>
+<script src="/icons.js?v=52"></script>
+<script src="/docs.js?v=52"></script>
+<script src="/motion.js?v=52"></script>
+<script src="/site.js?v=52"></script>
 </body>
 </html>

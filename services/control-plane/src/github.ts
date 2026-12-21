@@ -215,6 +215,7 @@ async function tokenRequest(body: Record<string, string>): Promise<TokenPayload>
     headers: { accept: "application/json", "content-type": "application/json" },
     body: JSON.stringify(body),
   });
+  if (res.status >= 500) throw new Error(`GitHub sign-in is unavailable (${res.status})`);
   return (await res.json()) as TokenPayload;
 }
 
@@ -287,6 +288,11 @@ export async function refreshTokens(refreshToken: string): Promise<GitHubTokens>
     grant_type: "refresh_token",
     refresh_token: refreshToken,
   });
+  if (data.error === "incorrect_client_credentials") {
+    // Our secret is wrong, not their token. Treating it as theirs would throw
+    // away every signed-in user's credential over a typo in one variable.
+    throw new Error("GitHub rejected this deployment's client id or secret");
+  }
   if (!data.access_token) {
     throw new GitHubAuthError(data.error_description ?? "GitHub refused to refresh this session");
   }
@@ -305,8 +311,28 @@ async function ghGet<T>(token: string, path: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-export interface GitHubUser { login: string; name: string | null; email: string | null; avatar_url: string; }
-export interface GitHubOrg { login: string; avatar_url: string; description?: string | null; type?: string; }
+/**
+ * Every page of a list.
+ *
+ * GitHub returns a hundred at most and says nothing in the body about the rest,
+ * so an account with 140 repositories showed 100 of them, and the one somebody
+ * was looking for simply was not there.
+ */
+async function ghGetAll<T>(token: string, path: string, pick: (body: unknown) => T[] | undefined): Promise<T[]> {
+  const out: T[] = [];
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const suffix = page === 1 ? "" : `&page=${page}`;
+    const items = pick(await ghGet<unknown>(token, `${path}?per_page=${PAGE_SIZE}${suffix}`)) ?? [];
+    out.push(...items);
+    if (items.length < PAGE_SIZE) break;
+  }
+  return out;
+}
+const PAGE_SIZE = 100;
+const MAX_PAGES = 30;
+
+export interface GitHubUser { id?: number; login: string; name: string | null; email: string | null; avatar_url: string; }
+export interface GitHubOrg { id?: number; login: string; avatar_url: string; description?: string | null; type?: string; }
 export interface GitHubRepo { name: string; full_name: string; private: boolean; description: string | null; language: string | null; owner: { login: string }; }
 
 export async function getUser(token: string): Promise<GitHubUser> {
@@ -315,21 +341,23 @@ export async function getUser(token: string): Promise<GitHubUser> {
 export async function getPrimaryEmail(token: string): Promise<string | null> {
   try {
     const emails = await ghGet<Array<{ email: string; primary: boolean; verified: boolean }>>(token, "/user/emails");
-    return (emails.find((e) => e.primary && e.verified) ?? emails[0])?.email ?? null;
+    // Verified ones only. An address GitHub has not confirmed is one its owner
+    // merely typed, and Cavix signs people in to existing accounts by address.
+    return (emails.find((e) => e.primary && e.verified) ?? emails.find((e) => e.verified))?.email ?? null;
   } catch {
     return null;
   }
 }
 /** The user's personal account plus every org they belong to. */
 export async function getOrgs(token: string, user: GitHubUser): Promise<GitHubOrg[]> {
-  const orgs = await ghGet<GitHubOrg[]>(token, "/user/orgs");
-  return [{ login: user.login, avatar_url: user.avatar_url, type: "User", description: "Your personal repositories" }, ...orgs];
+  const orgs = await ghGetAll<GitHubOrg>(token, "/user/orgs", (b) => b as GitHubOrg[]);
+  return [{ ...(user.id ? { id: user.id } : {}), login: user.login, avatar_url: user.avatar_url, type: "User", description: "Your personal repositories" }, ...orgs];
 }
 /** Repos for an owner (the user's own, or an org's). */
 export async function getRepos(token: string, owner: string, isUser: boolean): Promise<GitHubRepo[]> {
-  const path = isUser ? "/user/repos?per_page=100&sort=updated&affiliation=owner" : `/orgs/${owner}/repos?per_page=100&sort=updated`;
-  const repos = await ghGet<GitHubRepo[]>(token, path);
-  return isUser ? repos.filter((r) => r.owner.login === owner) : repos;
+  const path = isUser ? "/user/repos" : `/orgs/${encodeURIComponent(owner)}/repos`;
+  const repos = await ghGetAll<GitHubRepo>(token, path, (b) => b as GitHubRepo[]);
+  return isUser ? repos.filter((r) => r.owner.login.toLowerCase() === owner.toLowerCase()) : repos;
 }
 
 // ---------------------------------------------------------------------------
@@ -361,14 +389,31 @@ export interface GitHubInstallation {
 
 /** Installations of THIS GitHub App that the signed-in user can access. */
 export async function getInstallations(token: string): Promise<GitHubInstallation[]> {
-  const data = await ghGet<{ installations: GitHubInstallation[] }>(token, "/user/installations?per_page=100");
-  return data.installations ?? [];
+  return ghGetAll<GitHubInstallation>(token, "/user/installations", (b) => (b as { installations?: GitHubInstallation[] }).installations);
 }
 
 /** Repositories the user can access within a given installation. */
 export async function getInstallationRepos(token: string, installationId: number): Promise<GitHubRepo[]> {
-  const data = await ghGet<{ repositories: GitHubRepo[] }>(token, `/user/installations/${installationId}/repositories?per_page=100`);
-  return data.repositories ?? [];
+  return ghGetAll<GitHubRepo>(
+    token,
+    `/user/installations/${installationId}/repositories`,
+    (b) => (b as { repositories?: GitHubRepo[] }).repositories,
+  );
+}
+
+/**
+ * One repository, if this person can reach it through the installed App.
+ *
+ * Asked of the installation rather than of `/repos/owner/name`, because the
+ * second answers yes to everybody for a public repository. This list holds only
+ * repositories the person has been given access to.
+ */
+export async function findInstalledRepo(token: string, fullName: string): Promise<GitHubRepo | null> {
+  const owner = fullName.split("/")[0].toLowerCase();
+  const install = (await getInstallations(token)).find((i) => i.account.login.toLowerCase() === owner);
+  if (!install) return null;
+  const wanted = fullName.toLowerCase();
+  return (await getInstallationRepos(token, install.id)).find((r) => r.full_name.toLowerCase() === wanted) ?? null;
 }
 
 // In demo mode, pretend the app is installed on the personal account + cavix-labs,

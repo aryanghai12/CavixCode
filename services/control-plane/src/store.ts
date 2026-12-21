@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { Finding, Severity } from "@cavix/core";
+import { OrgGraph } from "@cavix/orggraph";
 import { computeOrgRollup, InMemoryAnalyticsStore, type ReviewEvent } from "@cavix/analytics";
 import { calibrate, type DecisionRecord, type OrgCalibration } from "@cavix/learning";
 import {
@@ -27,6 +28,40 @@ export type DecisionState = "accepted" | "rejected";
 
 export type Role = "owner" | "admin" | "reviewer" | "member";
 
+export const ROLES: readonly Role[] = ["owner", "admin", "reviewer", "member"];
+
+/**
+ * A link that lets somebody into a workspace.
+ *
+ * Joining used to need nothing but the workspace's NAME: sign up, type "acme",
+ * and you were a member of acme, reading the findings on its private
+ * repositories. A name is not a secret, so joining takes something that is.
+ */
+export interface Invite {
+  code: string;
+  org: string;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+/** How long an invite link works. Long enough for a holiday, short of forever. */
+export const INVITE_TTL_MS = 14 * 24 * 3600_000;
+
+/** What an invited teammate can do on arrival. An owner can change it. */
+export const INVITED_ROLE: Role = "reviewer";
+
+/**
+ * Names a workspace may have. A slash is excluded because names are joined with
+ * repository names in URLs and logs, and control characters because they are how
+ * two different names are made to look the same.
+ */
+const ORG_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._&'-]{0,63}$/u;
+
+export function isValidOrgName(name: string): boolean {
+  return ORG_NAME.test(name);
+}
+
 export interface User {
   id: string;
   email: string;
@@ -37,6 +72,10 @@ export interface User {
   createdAt: string;
   provider?: "password" | "github" | "gitlab";
   githubLogin?: string;
+  /** GitHub's numeric account id. A login and an email can both change; this cannot. */
+  githubId?: number;
+  /** Sessions issued before this moment are refused. ISO timestamp. */
+  sessionsValidAfter?: string;
 }
 
 /** What the API returns for a user — never the password hash. */
@@ -249,6 +288,8 @@ export interface Repo {
   visibility: "public" | "private";
   /** Whether Cavix reviews this repo. The execution gatekeeper reviews only if true. */
   enabled: boolean;
+  /** Which host it lives on. Absent on rows written before this was recorded. */
+  platform?: string;
 }
 
 export interface ProvenCatch {
@@ -400,7 +441,7 @@ export interface OrgStats {
 
 export interface Store {
   createOrg(name: string, opts?: { tier?: OrgTier; provenFeedOptIn?: boolean }): Org;
-  createRepo(org: string, name: string, opts?: { visibility?: "public" | "private"; enabled?: boolean }): Repo;
+  createRepo(org: string, name: string, opts?: { visibility?: "public" | "private"; enabled?: boolean; platform?: string }): Repo;
   getOrg(name: string): Org | undefined;
   setProvenFeedOptIn(org: string, optIn: boolean): void;
   listOrgs(): Org[];
@@ -411,7 +452,9 @@ export interface Store {
   /** Gatekeeper: is this "owner/name" repo enabled in any workspace? */
   isRepoEnabled(fullName: string): boolean;
   /** Gatekeeper detail: the enabled row plus the workspace that owns it (for BYOK). */
-  lookupRepo(fullName: string): { org: string; repo: Repo } | null;
+  lookupRepo(fullName: string, platform?: string): { org: string; repo: Repo } | null;
+  /** This workspace's own row for a repository, switched on or not. */
+  getRepo(org: string, name: string): Repo | undefined;
   saveReview(input: SaveReviewInput): ReviewRecord;
   listReviews(org?: string, limit?: number): ReviewRecord[];
   getReview(id: string): ReviewRecord | undefined;
@@ -453,8 +496,21 @@ export interface Store {
   verifyLogin(email: string, password: string): PublicUser | null;
   listTeam(org: string): PublicUser[];
   setRole(org: string, userId: string, role: Role): PublicUser;
+  /** Take somebody out of a workspace. Their sessions end with it. */
+  removeUser(org: string, userId: string): void;
+  /** A fresh invite link for a workspace. Replaces the previous one. */
+  createInvite(org: string, createdBy: string): Invite;
+  /** The workspace's current link, if one is live. */
+  inviteFor(org: string): Invite | undefined;
+  revokeInvite(org: string): void;
+  /** Look a code up. Undefined when it never existed, was replaced, or expired. */
+  getInvite(code: string): Invite | undefined;
+  /** Move an existing account into the workspace an invite names. Throws when it may not. */
+  acceptInvite(userId: string, code: string): PublicUser;
   /** Create or update a user signed in via an OAuth provider (GitHub/GitLab). */
-  upsertOAuthUser(input: { email: string; name: string; org: string; provider: "github" | "gitlab"; login: string }): PublicUser;
+  upsertOAuthUser(input: OAuthUserInput): PublicUser;
+  /** The same, saying whether it opened a new workspace. */
+  signInOAuth(input: OAuthUserInput): { user: PublicUser; newWorkspace: boolean };
   setOAuthToken(userId: string, tokens: OAuthTokens): void;
   getOAuthToken(userId: string): OAuthTokens | null;
   /** Forget a dead credential, so the UI stops pretending the user is connected. */
@@ -471,6 +527,10 @@ export interface Store {
   getInstallation(id: number): Installation | undefined;
   /** Forget one, on `installation.deleted`. */
   removeInstallation(id: number): void;
+  /** The workspace opened by the person with this GitHub login. */
+  orgOfGitHubLogin(login: string): string | undefined;
+  /** A GitHub account was renamed: rewrite "old/repo" to "new/repo" everywhere. */
+  renameOwner(from: string, to: string): void;
   // --- review runs: at most one review of a pull request in flight ---
   /**
    * Ask to run a review. Returns what the caller should do.
@@ -565,6 +625,20 @@ export interface Store {
   platformStats(): PlatformStats;
 }
 
+export interface OAuthUserInput {
+  email: string;
+  name: string;
+  /** The workspace name to open for somebody new. Adjusted if it is taken. */
+  org: string;
+  provider: "github" | "gitlab";
+  login: string;
+  providerId?: number;
+  /** The provider vouched for this address. False for demo sign-in. */
+  verified?: boolean;
+  /** Join the workspace this invite names instead of opening one. */
+  invite?: string;
+}
+
 function defaultSettings(): OrgSettings {
   return {
     llmProvider: process.env.CAVIX_LLM_PROVIDER ?? "anthropic",
@@ -625,6 +699,8 @@ export interface StoreSnapshot {
    * could disagree with nothing anywhere noticing.
    */
   installations?: Installation[];
+  /** Live invite links. Optional so an older snapshot still restores. */
+  invites?: Invite[];
 }
 
 /**
@@ -674,6 +750,8 @@ export interface OAuthStateRecord {
   target?: string;
   /** Where to send them afterwards. Validated before it is stored. */
   next?: string;
+  /** The invite they arrived with, checked again when they come back. */
+  invite?: string;
   createdAt: number;
 }
 
@@ -727,6 +805,98 @@ const MAX_PR_LEDGERS = 20_000;
  */
 const MAX_REVIEW_RUNS = 20_000;
 
+/** Public feed entries and mute events kept. Both only ever show their newest. */
+const MAX_FEED = 1_000;
+const MAX_MUTES = 20_000;
+
+const PROVIDERS = ["anthropic", "openai", "google", "selfhosted"];
+const TONES: readonly Tone[] = ["concise", "detailed", "educational", "assertive", "chill"];
+const FAIL_ON = ["critical", "high", "medium", "low", "info"];
+
+/**
+ * A settings change off the wire, checked field by field.
+ *
+ * What is stored here is what the orchestrator runs on every pull request. A
+ * `failOn` that arrived as a string, or a `rules` list holding an object, used to
+ * be saved as sent and then broke every review in the workspace until somebody
+ * worked out which setting it was. So a value of the wrong shape is refused, by
+ * name, at the moment somebody can still fix it.
+ *
+ * Unknown keys are dropped: a page from an older or newer build is not an error.
+ */
+export function coerceSettingsPatch(body: Record<string, unknown>): Partial<OrgSettings> {
+  const out: Record<string, unknown> = {};
+  const bad = (key: string, want: string): never => {
+    throw new Error(`${key} must be ${want}`);
+  };
+  const has = (o: Record<string, unknown>, k: string) => o[k] !== undefined;
+  const object = (key: string): Record<string, unknown> => {
+    const v = body[key];
+    if (typeof v !== "object" || v === null || Array.isArray(v)) bad(key, "an object");
+    return v as Record<string, unknown>;
+  };
+  const strings = (key: string, v: unknown, max: number, length: number): string[] => {
+    if (!Array.isArray(v) || v.some((s) => typeof s !== "string")) bad(key, "a list of text");
+    const list = [...new Set((v as string[]).map((s) => s.trim()).filter(Boolean))];
+    if (list.length > max || list.some((s) => s.length > length)) {
+      bad(key, `at most ${max} entries of ${length} characters`);
+    }
+    return list;
+  };
+
+  for (const k of ["autoReview", "reviewDraftPRs", "policyEnabled", "verifyFindings", "summaryInDescription", "requestChangesOnFail"]) {
+    if (!has(body, k)) continue;
+    if (typeof body[k] !== "boolean") bad(k, "true or false");
+    out[k] = body[k];
+  }
+  if (has(body, "llmProvider")) {
+    if (!PROVIDERS.includes(body.llmProvider as string)) bad("llmProvider", `one of ${PROVIDERS.join(", ")}`);
+    out.llmProvider = body.llmProvider;
+  }
+  if (has(body, "llmModel")) {
+    const model = typeof body.llmModel === "string" ? body.llmModel.trim() : "";
+    if (!model || model.length > 200) bad("llmModel", "a model id");
+    out.llmModel = model;
+  }
+  if (has(body, "tone")) {
+    if (!TONES.includes(body.tone as Tone)) bad("tone", `one of ${TONES.join(", ")}`);
+    out.tone = body.tone;
+  }
+  if (has(body, "failOn")) {
+    const list = strings("failOn", body.failOn, FAIL_ON.length, 20);
+    if (list.some((s) => !FAIL_ON.includes(s))) bad("failOn", `a list of ${FAIL_ON.join(", ")}`);
+    out.failOn = list;
+  }
+  if (has(body, "pathFilters")) {
+    const pf = object("pathFilters");
+    out.pathFilters = {
+      ...(has(pf, "include") ? { include: strings("pathFilters.include", pf.include, 200, 300) } : {}),
+      ...(has(pf, "exclude") ? { exclude: strings("pathFilters.exclude", pf.exclude, 200, 300) } : {}),
+    };
+  }
+  if (has(body, "preMergeChecks")) {
+    const pm = object("preMergeChecks");
+    if (has(pm, "enabled") && typeof pm.enabled !== "boolean") bad("preMergeChecks.enabled", "true or false");
+    out.preMergeChecks = {
+      ...(has(pm, "enabled") ? { enabled: pm.enabled } : {}),
+      ...(has(pm, "rules") ? { rules: strings("preMergeChecks.rules", pm.rules, 100, 500) } : {}),
+    };
+  }
+  if (has(body, "reviewSections")) {
+    const rs = object("reviewSections");
+    const known = Object.keys(defaultSettings().reviewSections);
+    const sections: Record<string, boolean> = {};
+    for (const k of known) {
+      if (!has(rs, k)) continue;
+      if (typeof rs[k] !== "boolean") bad(`reviewSections.${k}`, "true or false");
+      sections[k] = rs[k] as boolean;
+    }
+    out.reviewSections = sections;
+  }
+  if (typeof body.reviewsPerPullRequest === "number") out.reviewsPerPullRequest = body.reviewsPerPullRequest;
+  return out as Partial<OrgSettings>;
+}
+
 export class InMemoryStore implements Store {
   private orgs = new Map<string, Org>();
   private repos = new Map<string, Repo>();
@@ -761,6 +931,7 @@ export class InMemoryStore implements Store {
    * persisting them would put a PKCE verifier in the database for no benefit.
    */
   private oauthStates = new Map<string, OAuthStateRecord>();
+  private invites = new Map<string, Invite>();
   private mutes: MuteEvent[] = [];
   private orgGraphs = new Map<string, StoredOrgGraph>();
   private ciRuns = new Map<string, StoredCiHistory>();
@@ -785,7 +956,10 @@ export class InMemoryStore implements Store {
     if (!o) throw new Error(`no such org: ${org}`);
     o.provenFeedOptIn = optIn;
   }
-  createRepo(org: string, name: string, opts: { visibility?: "public" | "private"; enabled?: boolean } = {}): Repo {
+  getRepo(org: string, name: string): Repo | undefined {
+    return this.repos.get(repoKey(org, name));
+  }
+  createRepo(org: string, name: string, opts: { visibility?: "public" | "private"; enabled?: boolean; platform?: string } = {}): Repo {
     const visibility = opts.visibility ?? "private";
     const o = this.orgs.get(org);
     // Free tier onboards PUBLIC repos only — paid (or an active trial) unlocks private.
@@ -793,17 +967,35 @@ export class InMemoryStore implements Store {
     if (o?.tier === "free" && !onTrial && visibility !== "public") {
       throw new Error("free tier supports public repositories only; upgrade or start a trial for private repos");
     }
-    const repo: Repo = { id: id8("repo"), org, name, visibility, enabled: opts.enabled ?? true };
-    this.repos.set(`${org}/${name}`, repo);
+    const repo: Repo = {
+      id: id8("repo"),
+      org,
+      name,
+      visibility,
+      enabled: opts.enabled ?? true,
+      ...(opts.platform ? { platform: opts.platform } : {}),
+    };
+    this.repos.set(repoKey(org, name), repo);
     return repo;
   }
   setRepoEnabled(org: string, name: string, enabled: boolean, visibility: "public" | "private" = "private"): Repo | null {
-    const repo = this.repos.get(`${org}/${name}`);
-    if (!repo) {
-      // Disabling a repo we never tracked is a no-op; enabling creates the row.
-      return enabled ? this.createRepo(org, name, { visibility, enabled: true }) : null;
+    if (enabled) {
+      // One repository, one workspace. A second one switching it on used to look
+      // like it worked while every review went on landing in the first.
+      const owner = this.lookupRepo(name, "github");
+      if (owner && owner.org !== org) {
+        throw new Error(`${name} is already being reviewed by another Cavix workspace. Switch it off there first.`);
+      }
+      // Always through createRepo, so the tier rule is asked every time and the
+      // visibility follows GitHub if the repository was made public or private.
+      const prior = this.getRepo(org, name);
+      const repo = this.createRepo(org, name, { visibility, enabled: true, platform: "github" });
+      if (prior) repo.id = prior.id;
+      return repo;
     }
-    repo.enabled = enabled;
+    const repo = this.getRepo(org, name);
+    if (!repo) return null; // switching off a repo we never tracked is a no-op
+    repo.enabled = false;
     return repo;
   }
   isRepoEnabled(fullName: string): boolean {
@@ -814,9 +1006,13 @@ export class InMemoryStore implements Store {
    * The orchestrator needs the owning org to load that workspace's BYOK key —
    * the GitHub owner login is a different name and must not be used for it.
    */
-  lookupRepo(fullName: string): { org: string; repo: Repo } | null {
+  lookupRepo(fullName: string, platform?: string): { org: string; repo: Repo } | null {
     for (const r of this.repos.values()) {
-      if (r.name === fullName && r.enabled !== false) return { org: r.org, repo: r };
+      if (r.name !== fullName || r.enabled === false) continue;
+      // "acme/api" on GitLab is not "acme/api" on GitHub. Rows written before
+      // the platform was recorded match any, as they always did.
+      if (platform && r.platform && r.platform !== platform) continue;
+      return { org: r.org, repo: r };
     }
     return null;
   }
@@ -827,7 +1023,30 @@ export class InMemoryStore implements Store {
     return [...this.repos.values()].filter((r) => r.org === org);
   }
   removeRepo(org: string, name: string): boolean {
-    return this.repos.delete(`${org}/${name}`);
+    return this.repos.delete(repoKey(org, name));
+  }
+
+  /**
+   * A repository or its owner was renamed on GitHub.
+   *
+   * Webhooks carry the new name from that moment, so a row still under the old
+   * one reads as "not switched on" and reviews stop with nothing to explain it.
+   * The open findings are filed by name too and move with it.
+   */
+  private renameRepo(from: string, to: string): void {
+    if (from === to) return;
+    for (const repo of [...this.repos.values()]) {
+      if (repo.name !== from || (repo.platform && repo.platform !== "github")) continue;
+      this.repos.delete(repoKey(repo.org, from));
+      repo.name = to;
+      if (!this.getRepo(repo.org, to)) this.repos.set(repoKey(repo.org, to), repo);
+      for (const [key, ledger] of [...this.prLedgers]) {
+        const [org, name, pr] = key.split("\u001f");
+        if (org !== repo.org || name !== from) continue;
+        this.prLedgers.delete(key);
+        this.prLedgers.set(this.prKey(org, to, Number(pr)), ledger);
+      }
+    }
   }
 
   reviewCountSince(org: string, sinceMs: number): number {
@@ -966,11 +1185,12 @@ export class InMemoryStore implements Store {
     // Proven-catches feed: only VERIFIED findings, only if the org opted in AND
     // the repo is public. Never leak private-repo data.
     const org = this.orgs.get(input.org);
-    const repo = this.repos.get(`${input.org}/${input.repo}`);
+    const repo = this.getRepo(input.org, input.repo);
     if (org?.provenFeedOptIn && repo?.visibility === "public") {
       for (const f of findings) {
         if (f.verified) this.feed.unshift({ org: input.org, repo: input.repo, title: f.title, category: f.category, severity: f.severity, at: record.createdAt });
       }
+      this.feed.length = Math.min(this.feed.length, MAX_FEED);
     }
     return record;
   }
@@ -1140,34 +1360,170 @@ export class InMemoryStore implements Store {
   setRole(org: string, userId: string, role: Role): PublicUser {
     const u = this.users.get(userId);
     if (!u || u.org !== org) throw new Error("no such user in this org");
+    if (!ROLES.includes(role)) throw new Error(`role must be one of ${ROLES.join(", ")}`);
+    if (role !== "owner") this.keepAnOwner(u);
     u.role = role;
     return toPublic(u);
   }
-  upsertOAuthUser(input: { email: string; name: string; org: string; provider: "github" | "gitlab"; login: string }): PublicUser {
+
+  /** A workspace with no owner is one nobody can ever manage again. */
+  private keepAnOwner(leaving: User): void {
+    if (leaving.role !== "owner") return;
+    const owners = [...this.users.values()].filter((u) => u.org === leaving.org && u.role === "owner");
+    if (owners.length <= 1) throw new Error("this is the only owner; make somebody else an owner first");
+  }
+
+  removeUser(org: string, userId: string): void {
+    const u = this.users.get(userId);
+    if (!u || u.org !== org) throw new Error("no such user in this org");
+    this.keepAnOwner(u);
+    this.users.delete(u.id);
+    this.usersByEmail.delete(u.email);
+    this.oauthTokens.delete(u.id);
+  }
+
+  // ---------- invites ----------
+
+  createInvite(org: string, createdBy: string): Invite {
+    if (!this.orgs.has(org)) throw new Error(`no such org: ${org}`);
+    this.revokeInvite(org);
+    const now = Date.now();
+    const invite: Invite = {
+      code: randomBytes(18).toString("base64url"),
+      org,
+      createdBy,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + INVITE_TTL_MS).toISOString(),
+    };
+    this.invites.set(invite.code, invite);
+    return invite;
+  }
+
+  inviteFor(org: string): Invite | undefined {
+    for (const i of this.invites.values()) if (i.org === org) return this.getInvite(i.code);
+    return undefined;
+  }
+
+  revokeInvite(org: string): void {
+    for (const i of [...this.invites.values()]) if (i.org === org) this.invites.delete(i.code);
+  }
+
+  getInvite(code: string): Invite | undefined {
+    const invite = this.invites.get(code);
+    if (!invite) return undefined;
+    if (Date.parse(invite.expiresAt) <= Date.now()) {
+      this.invites.delete(code);
+      return undefined;
+    }
+    return invite;
+  }
+
+  acceptInvite(userId: string, code: string): PublicUser {
+    const user = this.users.get(userId);
+    if (!user) throw new Error("no such user");
+    const invite = this.getInvite(code);
+    if (!invite) throw new Error("this invite link has expired; ask for a new one");
+    if (user.org === invite.org) return toPublic(user);
+
+    // An account belongs to one workspace. Somebody who signed in before being
+    // invited has one of their own with nothing in it, and is moved out of it. A
+    // workspace in use is not something to abandon on a click.
+    const left = user.org;
+    const inUse =
+      this.listTeam(left).length > 1 ||
+      this.listRepos(left).length > 0 ||
+      this.apiKeys.has(left) ||
+      this.reviews.some((r) => r.org === left);
+    if (inUse) {
+      throw new Error(
+        `this account already belongs to the workspace "${left}", which is in use. Join "${invite.org}" with a different account.`,
+      );
+    }
+    this.orgs.delete(left);
+    this.settings.delete(left);
+    this.revokeInvite(left);
+    for (const i of this.listInstallations(left)) this.removeInstallation(i.id);
+    user.org = invite.org;
+    user.role = INVITED_ROLE;
+    return toPublic(user);
+  }
+
+  /** The name asked for, or the nearest free one. */
+  private freeOrgName(wanted: string): string {
+    const taken = new Set([...this.orgs.keys()].map((n) => n.toLowerCase()));
+    // Set up in advance by an admin and waiting for its first person.
+    if (this.orgs.has(wanted) && this.listTeam(wanted).length === 0) return wanted;
+    let name = wanted;
+    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${wanted}-${n}`;
+    return name;
+  }
+  upsertOAuthUser(input: OAuthUserInput): PublicUser {
+    return this.signInOAuth(input).user;
+  }
+  signInOAuth(input: OAuthUserInput): { user: PublicUser; newWorkspace: boolean } {
     const email = input.email.trim().toLowerCase();
-    const existing = this.usersByEmail.get(email);
+    const existing = this.oauthAccount(input, email);
     if (existing) {
+      if (input.verified && existing.provider !== input.provider) {
+        // The first time GitHub vouches for this address. Nobody ever proved the
+        // password account behind it belonged to the same person: anyone can sign
+        // up with somebody else's email and wait for them. So the password stops
+        // working and whoever is signed in with it is signed out.
+        existing.passwordHash = hashPassword(randomUUID());
+        existing.sessionsValidAfter = new Date().toISOString();
+      }
       existing.provider = input.provider;
       existing.githubLogin = input.login;
+      if (input.providerId) existing.githubId = input.providerId;
       if (input.name) existing.name = input.name;
-      return toPublic(existing);
+      // Follow a changed address, but never trade a real one for the placeholder
+      // GitHub gives out when somebody hides theirs.
+      if (email !== existing.email && !isNoreply(email) && !this.usersByEmail.has(email)) {
+        this.usersByEmail.delete(existing.email);
+        existing.email = email;
+        this.usersByEmail.set(email, existing);
+      }
+      return { user: toPublic(existing), newWorkspace: false };
     }
-    if (!this.orgs.has(input.org)) this.createOrg(input.org, { tier: "free" });
-    const isFirst = this.listTeam(input.org).length === 0;
+
+    const invite = input.invite ? this.getInvite(input.invite) : undefined;
+    if (input.invite && !invite) throw new Error("this invite link has expired; ask for a new one");
+    const org = invite ? invite.org : this.freeOrgName(input.org);
+    if (!this.orgs.has(org)) this.createOrg(org, { tier: "free" });
+    const isFirst = this.listTeam(org).length === 0;
     const user: User = {
       id: id8("usr"),
       email,
       name: input.name || input.login,
-      org: input.org,
-      role: isFirst ? "owner" : "member",
+      org,
+      role: isFirst ? "owner" : INVITED_ROLE,
       passwordHash: hashPassword(randomUUID()), // unusable password; login is via OAuth
       createdAt: new Date().toISOString(),
       provider: input.provider,
       githubLogin: input.login,
+      ...(input.providerId ? { githubId: input.providerId } : {}),
     };
     this.users.set(user.id, user);
     this.usersByEmail.set(email, user);
-    return toPublic(user);
+    return { user: toPublic(user), newWorkspace: isFirst };
+  }
+
+  /**
+   * Which account a provider sign-in belongs to.
+   *
+   * The numeric id first, because an email is not a stable key: make yours
+   * private, or change it, and a lookup by email alone opens a second account
+   * with an empty workspace while the real one sits there unreachable.
+   */
+  private oauthAccount(input: OAuthUserInput, email: string): User | undefined {
+    if (input.providerId) {
+      for (const u of this.users.values()) if (u.githubId === input.providerId) return u;
+    }
+    const byEmail = this.usersByEmail.get(email);
+    if (byEmail) return byEmail;
+    // Accounts from before the id was stored, filed under GitHub's placeholder.
+    const legacy = this.usersByEmail.get(`${input.login.toLowerCase()}@users.noreply.github.com`);
+    return legacy && !legacy.githubId && legacy.githubLogin === input.login ? legacy : undefined;
   }
   setOAuthToken(userId: string, tokens: OAuthTokens): void {
     this.oauthTokens.set(userId, encryptSecret(JSON.stringify(tokens)));
@@ -1223,9 +1579,32 @@ export class InMemoryStore implements Store {
     const existing = this.installations.get(install.id);
     // Out-of-order delivery. Applying it would revert the repository set to what
     // it was before the newer event, and nothing would ever say so.
-    if (existing && install.updatedAt < existing.updatedAt) return null;
+    if (existing && isOlder(install.updatedAt, existing.updatedAt)) return null;
+    this.followRenames(existing?.repos ?? [], install.repos);
     this.installations.set(install.id, install);
     return install;
+  }
+
+  /** The same repository id under a new name is a rename, not a new repository. */
+  private followRenames(before: Installation["repos"], after: Installation["repos"]): void {
+    const was = new Map(before.filter((r) => r.id > 0).map((r) => [r.id, r.fullName]));
+    for (const r of after) {
+      const old = was.get(r.id);
+      if (old && r.fullName) this.renameRepo(old, r.fullName);
+    }
+  }
+
+  orgOfGitHubLogin(login: string): string | undefined {
+    const wanted = login.toLowerCase();
+    if (!wanted) return undefined;
+    for (const u of this.users.values()) if (u.githubLogin?.toLowerCase() === wanted) return u.org;
+    return undefined;
+  }
+
+  renameOwner(from: string, to: string): void {
+    const prefix = `${from}/`;
+    const names = new Set([...this.repos.values()].map((r) => r.name).filter((n) => n.startsWith(prefix)));
+    for (const name of names) this.renameRepo(name, `${to}/${name.slice(prefix.length)}`);
   }
 
   listInstallations(org: string): Installation[] {
@@ -1340,9 +1719,10 @@ export class InMemoryStore implements Store {
   ): Installation | undefined {
     const install = this.installations.get(id);
     if (!install) return undefined;
-    if (at < install.updatedAt) return install; // stale delivery, see saveInstallation
+    if (isOlder(at, install.updatedAt)) return install; // stale delivery, see saveInstallation
     const gone = new Set(removed);
     const byId = new Map(install.repos.filter((r) => !gone.has(r.id)).map((r) => [r.id, r]));
+    this.followRenames(install.repos, added);
     for (const r of added) byId.set(r.id, r);
     const next: Installation = { ...install, repos: [...byId.values()], updatedAt: at };
     this.installations.set(id, next);
@@ -1378,6 +1758,9 @@ export class InMemoryStore implements Store {
   }
   updateSettings(org: string, patch: Partial<OrgSettings>): OrgSettings {
     const s = this.getSettings(org);
+    if (patch.pathFilters) patch = { ...patch, pathFilters: { ...s.pathFilters, ...patch.pathFilters } };
+    if (patch.preMergeChecks) patch = { ...patch, preMergeChecks: { ...s.preMergeChecks, ...patch.preMergeChecks } };
+    if (patch.reviewSections) patch = { ...patch, reviewSections: { ...s.reviewSections, ...patch.reviewSections } };
     // Only allow known, safe fields to be patched (never the fingerprint directly).
     // `airgapped` is deliberately NOT patchable: see getSettings. A dashboard
     // that can set it can lie about it.
@@ -1509,6 +1892,7 @@ export class InMemoryStore implements Store {
 
   recordMute(e: Omit<MuteEvent, "at">): void {
     this.mutes.push({ ...e, at: new Date().toISOString() });
+    if (this.mutes.length > MAX_MUTES) this.mutes.splice(0, this.mutes.length - MAX_MUTES);
   }
 
   listMutes(org: string, sinceMs?: number): MuteEvent[] {
@@ -1522,8 +1906,11 @@ export class InMemoryStore implements Store {
 
   saveOrgGraph(org: string, repo: string, graph: unknown): StoredOrgGraph {
     const prev = this.orgGraphs.get(org);
+    // Only THIS repository's part is taken from what was sent. The orchestrator
+    // sends the whole graph it loaded a minute ago with one repository redone,
+    // so two reviews finishing together each erased the other's work.
     const next: StoredOrgGraph = {
-      graph,
+      graph: prev?.graph && graph ? OrgGraph.fromJSON(prev.graph).withRepo(repo, OrgGraph.fromJSON(graph)).toJSON() : graph,
       indexedAt: { ...(prev?.indexedAt ?? {}), [repo]: new Date().toISOString() },
     };
     this.orgGraphs.set(org, next);
@@ -1834,13 +2221,14 @@ export class InMemoryStore implements Store {
       ciRuns: [...this.ciRuns.entries()],
       prLedgers: [...this.prLedgers.entries()],
       installations: [...this.installations.values()],
+      invites: [...this.invites.values()],
     };
   }
 
   /** Replace all state from a snapshot (rebuilds derived indexes + shared refs). */
   restore(s: StoreSnapshot): void {
     this.orgs = new Map((s.orgs ?? []).map((o) => [o.name, o]));
-    this.repos = new Map((s.repos ?? []).map((r) => [`${r.org}/${r.name}`, r]));
+    this.repos = new Map((s.repos ?? []).map((r) => [repoKey(r.org, r.name), r]));
     this.reviews = s.reviews ?? [];
     // Rebuild the findings index from the reviews so both point at the SAME object
     // (decisions mutate the shared finding and must show in listReviews).
@@ -1867,6 +2255,7 @@ export class InMemoryStore implements Store {
     // a finding forever on a pull request that fixed it months ago.
     this.prLedgers = new Map((s.prLedgers ?? []).map(([k, v]) => [k, coerceLedger(v)]));
     this.installations = new Map((s.installations ?? []).map((i) => [i.id, i]));
+    this.invites = new Map((s.invites ?? []).map((i) => [i.code, i]));
     // Derived from the decisions that were just replaced, so anything cached
     // from the previous state now describes a workspace that is no longer here.
     this.calibrations.clear();
@@ -1882,8 +2271,29 @@ function toPublic(u: User): PublicUser {
   return { id: u.id, email: u.email, name: u.name, org: u.org, role: u.role, createdAt: u.createdAt, provider: u.provider, githubLogin: u.githubLogin };
 }
 
+/**
+ * A new id. 64 random bits: these used to be 32, and at a hundred thousand
+ * findings two of them sharing an id is more likely than not, which files one
+ * customer's accept under another customer's finding.
+ */
 function id8(prefix: string): string {
-  return `${prefix}_${randomUUID().slice(0, 8)}`;
+  return `${prefix}_${randomBytes(8).toString("hex")}`;
+}
+
+/** Joined on a character neither half can contain. See prKey. */
+function repoKey(org: string, name: string): string {
+  return `${org}\u001f${name}`;
+}
+
+function isNoreply(email: string): boolean {
+  return email.endsWith("@users.noreply.github.com");
+}
+
+/** Compared as instants: "…:05Z" and "…:05.120Z" do not sort as text. */
+function isOlder(a: string, b: string): boolean {
+  const x = Date.parse(a);
+  const y = Date.parse(b);
+  return Number.isNaN(x) || Number.isNaN(y) ? a < b : Math.floor(x / 1000) < Math.floor(y / 1000);
 }
 
 /** A severity the ROI model knows how to price, or the quietest one. */

@@ -214,7 +214,7 @@ export interface ReviewWorkflowDeps {
   reviewer: Reviewer;
   logger?: WorkflowLogger;
   /** Execution gatekeeper: return enabled=false to skip (repo not toggled on). */
-  gate?: (fullName: string, pr?: number) => Promise<GateDecision>;
+  gate?: (fullName: string, pr?: number, platform?: string) => Promise<GateDecision>;
   /**
    * The per-pull-request finding ledger: what has been raised on this pull
    * request across every review it has had, and what is still open.
@@ -2674,7 +2674,7 @@ export function makeReviewHandler(shared: ReviewWorkflowDeps): ReviewHandler {
       // pushed to thirty times used to spend a free workspace's entire day, and
       // the customer experienced that as Cavix going down on repositories that
       // had nothing to do with it.
-      const decision = await deps.gate(job.repo, job.pr_number);
+      const decision = await deps.gate(job.repo, job.pr_number, platformOf(job));
       org = decision.org;
       if (org) ref.workspace = org;
       if (!decision.enabled) {

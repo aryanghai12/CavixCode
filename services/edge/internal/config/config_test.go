@@ -52,3 +52,20 @@ func TestLoad_DiscreteRedisVars_NoTLSByDefault(t *testing.T) {
 		t.Errorf("got addr=%q pw=%q tls=%v", c.RedisAddr, c.RedisPassword, c.RedisTLS)
 	}
 }
+
+// An unreadable Redis URL used to leave the address empty, which selects the
+// in-memory queue: webhooks acknowledged, reviews never run.
+func TestLoadRefusesAnUnreadableRedisURL(t *testing.T) {
+	t.Setenv("CAVIX_WEBHOOK_SECRET", "s")
+	for _, bad := range []string{"redis://user:p%zz@host:6379", "host:6379", "https://host"} {
+		t.Setenv("CAVIX_REDIS_URL", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("%q must be refused", bad)
+		}
+	}
+	t.Setenv("CAVIX_REDIS_URL", "rediss://default:pw@redis.example.com:6380")
+	c, err := Load()
+	if err != nil || c.RedisAddr != "redis.example.com:6380" || c.RedisPassword != "pw" || !c.RedisTLS {
+		t.Fatalf("valid URL not honoured: %+v %v", c, err)
+	}
+}

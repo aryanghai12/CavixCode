@@ -26,6 +26,14 @@ type Client struct {
 	w    *bufio.Writer
 }
 
+// ServerError is a reply Redis sent on purpose ("-ERR ..."). The connection is
+// still in step and can be reused, which is not true of any other error Do
+// returns: after a timeout the late reply is still on its way, and the next
+// command would read it as its own.
+type ServerError struct{ Message string }
+
+func (e *ServerError) Error() string { return "resp error: " + e.Message }
+
 // Options configures a connection. Managed Redis (Redis Cloud, Render Key Value,
 // Upstash) over the public internet requires a password and usually TLS.
 type Options struct {
@@ -134,7 +142,7 @@ func (c *Client) readReply() (any, error) {
 	case '+': // simple string
 		return rest, nil
 	case '-': // error
-		return nil, fmt.Errorf("resp error: %s", rest)
+		return nil, &ServerError{Message: rest}
 	case ':': // integer
 		return strconv.ParseInt(rest, 10, 64)
 	case '$': // bulk string

@@ -165,7 +165,7 @@ window.CavixCharts = (() => {
     const d = opts.delta;
     const has = typeof d === "number" && d !== 0;
     const better = has && (opts.goodDown ? d < 0 : d > 0);
-    const arrow = has ? (d > 0 ? "●" : "▼") : "";
+    const arrow = has ? (d > 0 ? "▲" : "▼") : "";
     const colour = has ? (better ? SERIES_2 : "#D98A8A") : INK_FAINT;
     return `<div class="stat">
       <div class="label">${esc(label)}</div>

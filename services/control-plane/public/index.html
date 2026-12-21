@@ -9,10 +9,10 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/theme.css?v=51">
-<link rel="stylesheet" href="/site.css?v=51">
-<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=51">
-<link rel="apple-touch-icon" href="/cavix-mark.svg?v=51">
+<link rel="stylesheet" href="/theme.css?v=52">
+<link rel="stylesheet" href="/site.css?v=52">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=52">
+<link rel="apple-touch-icon" href="/cavix-mark.svg?v=52">
 </head>
 <body>
 
@@ -29,7 +29,7 @@
 
 <nav class="nav" id="nav">
   <div class="nav-shell">
-    <a href="/" class="logo"><span class="logo-mark"><img src="/cavix-mark.svg?v=51" alt="" aria-hidden="true"></span> Cavix</a>
+    <a href="/" class="logo"><span class="logo-mark"><img src="/cavix-mark.svg?v=52" alt="" aria-hidden="true"></span> Cavix</a>
 
     <div class="nav-links">
       <a href="#proof">How it works</a>
@@ -233,12 +233,12 @@ status: <span class="t-cyan">UNVERIFIED</span>   suppressed, you never see it</p
         <span class="label">Sample review</span>
         <h2 class="display d-md" style="margin-top:18px">What Cavix actually leaves on your pull request</h2>
       </div>
-      <p>A summary in the description, the review itself in a comment, inline findings with the proof attached, and an optional gate before merge. This is the whole surface your team ever sees.</p>
+      <p>A summary in the description, a walkthrough of the change, inline findings with the proof attached, and an optional gate before merge. This is the whole surface your team ever sees.</p>
     </div>
 
     <div class="tabs rise" id="showcaseTabs" role="tablist">
       <button class="on" data-panel="summary" role="tab" aria-selected="true">PR description</button>
-      <button data-panel="review" role="tab" aria-selected="false">Review comment</button>
+      <button data-panel="review" role="tab" aria-selected="false">Walkthrough and review</button>
       <button data-panel="inline" role="tab" aria-selected="false">Inline finding</button>
       <button data-panel="premerge" role="tab" aria-selected="false">Pre merge checks</button>
     </div>
@@ -253,75 +253,62 @@ status: <span class="t-cyan">UNVERIFIED</span>   suppressed, you never see it</p
     <div class="panel-tab on" data-panel="summary">
       <div class="mock">
         <div class="mock-head">
-          <span class="logo-mark"><img src="/cavix-mark.svg?v=51" alt="" aria-hidden="true"></span>
+          <span class="logo-mark"><img src="/cavix-mark.svg?v=52" alt="" aria-hidden="true"></span>
           <span class="who">cavix</span><span class="pill pill-sm">pull request description</span>
           <span class="ago">just now</span>
         </div>
         <div class="mock-body">
-          <h4>Summary</h4>
-          <p>Refactors the refund flow and adds Stripe retry handling. The refund path is no longer idempotent, so a webhook re delivery can issue a second refund.</p>
-          <h4>What changed</h4>
+          <h4>Summary by Cavix</h4>
           <ul class="filelist">
-            <li><code>services/payments/refund.ts</code> <span>Issues the refund against the original charge</span></li>
-            <li><code>services/payments/webhook.ts</code> <span>Handles Stripe retry deliveries</span></li>
-            <li><code>test/refund.test.ts</code> <span>New retry regression test</span></li>
+            <li><b>New features</b> <span>Refunds now handle repeat Stripe deliveries.</span></li>
+            <li><b>Tests</b> <span>Added a regression test for a retried refund.</span></li>
           </ul>
           <p class="fine" style="margin:20px 0 0">Written into the description once, then rewritten in place on every re review, so it never stacks up. Whatever the author wrote is left exactly as they wrote it.</p>
         </div>
       </div>
     </div>
 
-    <!-- Panel: the review comment. Opens with scope and effort, then the
-         verdict, then the findings. -->
+    <!-- Panel: the walkthrough comment, then the review itself. -->
     <div class="panel-tab" data-panel="review">
       <div class="mock">
         <div class="mock-head">
-          <span class="logo-mark"><img src="/cavix-mark.svg?v=51" alt="" aria-hidden="true"></span>
-          <span class="who">cavix</span><span class="pill pill-sm">review comment</span>
+          <span class="logo-mark"><img src="/cavix-mark.svg?v=52" alt="" aria-hidden="true"></span>
+          <span class="who">cavix</span><span class="pill pill-sm">walkthrough and review</span>
           <span class="ago">just now</span>
         </div>
         <div class="mock-body">
-          <div class="strip">
-            <span class="pill pill-warn">Security: 1 high</span>
-            <span class="pill pill-ok">Execution proof: 1 verified</span>
-            <span class="pill pill-ok">Confidence: 86%</span>
-            <span class="pill">Review effort: 3 of 5</span>
-          </div>
-
-          <h4>Scope and effort</h4>
+          <h4>Walkthrough</h4>
+          <p>Refactors the refund flow and adds Stripe retry handling. Refunds are issued against the original charge, and the webhook accepts repeat deliveries.</p>
           <table class="dtable" style="margin-bottom:24px">
-            <thead><tr><th>Signal</th><th>Reading</th></tr></thead>
+            <thead><tr><th>Changes</th><th>Summary</th></tr></thead>
             <tbody>
-              <tr><td>Deep scan</td><td>2 subsystems traversed, 9 changed regions, TypeScript</td></tr>
-              <tr><td>Symbol scope</td><td><code>issueRefund</code>, <code>onWebhook</code></td></tr>
-              <tr><td>Security gate</td><td><span class="t-warn">1 exposure, highest severity high</span></td></tr>
-              <tr><td>Execution proof</td><td><span class="t-ok">1 of 2 findings reproduced in a sealed sandbox</span></td></tr>
-              <tr><td>Confidence</td><td>86% mean across the findings below</td></tr>
-              <tr><td>Review effort</td><td><b>3 of 5</b>, a focused read</td></tr>
+              <tr><td><b>Refund flow</b><div class="t-fade"><code>refund.ts</code>, <code>webhook.ts</code></div></td><td>Issues the refund and handles repeat deliveries</td></tr>
+              <tr><td><b>Tests</b><div class="t-fade"><code>refund.test.ts</code></div></td><td>Covers a refund that is retried</td></tr>
+              <tr><td><b>Review effort</b></td><td>3 (Moderate), about 20 minutes</td></tr>
             </tbody>
           </table>
 
-          <div class="note">
-            <div class="note-t">Fix these first</div>
-            <div class="note-b"><b>Refund can double apply on retry</b> <code>services/payments/refund.ts</code> line 87</div>
-          </div>
-
-          <h4>2 findings across 1 file</h4>
-          <table class="dtable">
+          <h4>Actionable comments posted: 1</h4>
+          <table class="dtable" style="margin-bottom:24px">
             <thead><tr><th>Line</th><th>Finding</th><th>Where</th></tr></thead>
             <tbody>
               <tr>
                 <td>87</td>
-                <td><b>Refund can double apply on retry</b> <span class="pill pill-sm pill-ok">verified</span><div class="t-fade">high, correctness, confidence 86%</div></td>
+                <td><b>Refund can double apply on retry</b> <span class="pill pill-sm pill-ok">verified</span><div class="t-fade">potential issue, major</div></td>
                 <td>inline</td>
               </tr>
               <tr>
                 <td>12</td>
-                <td><b>Duplicated retry constant</b><div class="t-fade">low, maintainability, confidence 52%</div></td>
-                <td>inline</td>
+                <td><b>Duplicated retry constant</b><div class="t-fade">nitpick</div></td>
+                <td>folded</td>
               </tr>
             </tbody>
           </table>
+
+          <div class="note">
+            <div class="note-t">Fix with Cavix</div>
+            <div class="note-b">Comment <code>@cavixcode fix</code> and Cavix opens a draft pull request that applies the fix it already proved.</div>
+          </div>
         </div>
       </div>
     </div>
@@ -341,10 +328,10 @@ status: <span class="t-cyan">UNVERIFIED</span>   suppressed, you never see it</p
         </div>
         <div class="cr-comment">
           <div class="cc-head">
-            <span class="logo-mark"><img src="/cavix-mark.svg?v=51" alt="" aria-hidden="true"></span>
+            <span class="logo-mark"><img src="/cavix-mark.svg?v=52" alt="" aria-hidden="true"></span>
             <span class="bot">cavix</span>
             <span class="pill pill-sm pill-ok">verified</span>
-            <span class="pill pill-sm pill-warn">high</span>
+            <span class="pill pill-sm pill-warn">major</span>
           </div>
           <div class="cc-body"><b>Refund can double apply on retry.</b> On a webhook re delivery this path issues a second refund. I reproduced it, then confirmed the guard fixes it:</div>
           <div class="cc-proof"><span class="t-key">repro</span>       node --test refund.retry.test.mjs  <span class="t-bad">exit 1</span>   <span class="t-dim">bug reproduced</span>
@@ -616,7 +603,7 @@ $ cavix review ./pr
   <div class="container">
     <div class="footer-grid">
       <div class="footer-col footer-brand">
-        <div class="logo"><span class="logo-mark"><img src="/cavix-mark.svg?v=51" alt="" aria-hidden="true"></span> Cavix</div>
+        <div class="logo"><span class="logo-mark"><img src="/cavix-mark.svg?v=52" alt="" aria-hidden="true"></span> Cavix</div>
         <p class="fine" style="max-width:38ch">The AI code reviewer that reproduces the bug before it says a word about it. Bring your own key, self host it, keep every byte.</p>
       </div>
       <div class="footer-col">
@@ -651,9 +638,9 @@ $ cavix review ./pr
   </div>
 </footer>
 
-<script src="/icons.js?v=51"></script>
-<script src="/pricing.js?v=51"></script>
-<script src="/motion.js?v=51"></script>
-<script src="/site.js?v=51"></script>
+<script src="/icons.js?v=52"></script>
+<script src="/pricing.js?v=52"></script>
+<script src="/motion.js?v=52"></script>
+<script src="/site.js?v=52"></script>
 </body>
 </html>

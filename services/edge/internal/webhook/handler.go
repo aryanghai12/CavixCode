@@ -18,9 +18,15 @@ import (
 // cap is a DoS guard so a hostile sender can't make us buffer unbounded memory.
 const maxBodyBytes = 5 << 20 // 5 MiB
 
-// enqueueTimeout bounds the enqueue round trip so the handler honors its <100ms
-// ACK budget even if the broker is briefly slow.
-const enqueueTimeout = 80 * time.Millisecond
+// enqueueTimeout bounds the enqueue round trip.
+//
+// The normal case is a millisecond or two and the ACK stays far inside its
+// 100ms goal. This is the ceiling for the abnormal one, and it used to be 80ms,
+// which is less than one round trip to a managed Redis in another region and far
+// less than reopening a dropped TLS connection to it. GitHub waits ten seconds
+// and does NOT redeliver a failed webhook by itself, so giving up after 80ms
+// turned a slow moment into a pull request that was never reviewed.
+const enqueueTimeout = 5 * time.Second
 
 // Handler implements the Stage 0 edge: verify → normalize → dedupe → enqueue →
 // ACK fast. It depends only on ports (queue.Producer, dedupe.Store), so tests
@@ -245,9 +251,7 @@ func (h *Handler) serveInstallation(w http.ResponseWriter, r *http.Request, deli
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), enqueueTimeout)
-	defer cancel()
-	if err := h.installs.Apply(ctx, change); err != nil {
+	if err := h.installs.Apply(r.Context(), change); err != nil {
 		h.log.Error("could not apply installation change", "delivery", delivery, "err", err.Error())
 		h.writeJSON(w, http.StatusAccepted, `{"status":"deferred","reason":"sink_unavailable"}`)
 		return
@@ -309,6 +313,12 @@ func (h *Handler) serveGitLab(w http.ResponseWriter, r *http.Request, start time
 // permission cannot be checked is an open door, and Bitbucket does not let a
 // review bot check an arbitrary commenter's without workspace-admin scope.
 func (h *Handler) serveBitbucket(w http.ResponseWriter, r *http.Request, start time.Time, event string, body []byte) {
+	// Data Center's "Test connection" button. It may arrive unsigned, it carries
+	// no work, and answering it says nothing about this deployment.
+	if event == BitbucketServerPingEvent {
+		h.writeJSON(w, http.StatusOK, `{"status":"pong"}`)
+		return
+	}
 	if h.bitbucketSecret == "" {
 		h.log.Warn("bitbucket webhook received but no bitbucket secret is configured", "event", event)
 		http.Error(w, "bitbucket ingestion is not enabled", http.StatusUnauthorized)
@@ -321,7 +331,14 @@ func (h *Handler) serveBitbucket(w http.ResponseWriter, r *http.Request, start t
 	}
 
 	delivery := r.Header.Get("X-Request-UUID")
-	job, err := NormalizeBitbucketPullRequest(body, delivery, event)
+	normalize := NormalizeBitbucketPullRequest
+	if IsBitbucketServerEvent(event) {
+		// Same vendor, different product: Data Center names its events
+		// differently and sends a payload of a different shape.
+		delivery = r.Header.Get("X-Request-Id")
+		normalize = NormalizeBitbucketServerPullRequest
+	}
+	job, err := normalize(body, delivery, event)
 	if err != nil {
 		if errors.Is(err, ErrNotTrigger) {
 			h.writeJSON(w, http.StatusAccepted, `{"status":"ignored","reason":"non_trigger_action"}`)
@@ -374,6 +391,9 @@ func (h *Handler) enqueue(w http.ResponseWriter, r *http.Request, start time.Tim
 	defer cancel()
 	msgID, err := h.queue.Enqueue(ctx, job)
 	if err != nil {
+		// Nothing was handed over, so nothing may be remembered: a redelivery of
+		// this event has to be accepted, not dropped as a duplicate.
+		h.dedupe.Forget(job.IdempotencyKey)
 		h.log.Error("enqueue failed", "delivery", delivery, "repo", job.Repo, "pr", job.PRNumber, "err", err.Error())
 		http.Error(w, "enqueue failed", http.StatusInternalServerError)
 		return

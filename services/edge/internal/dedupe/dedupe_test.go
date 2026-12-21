@@ -35,3 +35,13 @@ func TestMemoryStore_TTLExpiry(t *testing.T) {
 		t.Fatal("after TTL the key is forgotten → not a duplicate")
 	}
 }
+
+// A key whose work was never handed over must not block the retry.
+func TestForgetReleasesAKey(t *testing.T) {
+	s := NewMemoryStore(time.Hour)
+	s.SeenBefore("k")
+	s.Forget("k")
+	if s.SeenBefore("k") {
+		t.Fatal("a forgotten key must be accepted again")
+	}
+}

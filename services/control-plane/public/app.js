@@ -1,7 +1,7 @@
 // Cavix dashboard, a dependency-free single-page app over the control-plane API.
 (function () {
   const $ = (id) => document.getElementById(id);
-  const content = $("content");
+  const root = $("content");
   let me = null;       // current user
   let org = null;
 
@@ -14,7 +14,11 @@
     const btn = $("menuBtn");
     if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
   };
-  const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  // What this person may do. The server decides; this only keeps the page from
+  // offering a button that will be refused.
+  const canManage = () => me.role === "owner" || me.role === "admin";
+  const canDecide = () => me.role !== "member" || me.platformAdmin;
   const ic = (n, c) => (window.icon ? window.icon(n, c) : "");
   async function api(path, opts) {
     const res = await fetch(path, Object.assign({ headers: { "content-type": "application/json" } }, opts));
@@ -70,11 +74,32 @@
     if (me.platformAdmin) document.querySelectorAll(".admin-only").forEach((el) => el.classList.remove("hidden"));
     // Consistent SVG nav icons (view name maps 1:1 to an icon).
     if (window.icon) document.querySelectorAll(".nav-item").forEach((el) => { const s = el.querySelector(".ni-ico"); if (s) s.innerHTML = window.icon(el.dataset.view); });
+    // Every button in a rendered view says what it does in data attributes and is
+    // handled here. Nothing is ever written into an onclick: these pages are full
+    // of names other people chose, and the site's own policy refuses inline
+    // script anyway.
+    root.addEventListener("click", (e) => {
+      const to = e.target.closest("[data-go]");
+      if (to) { e.preventDefault(); return go(to.dataset.go); }
+      const el = e.target.closest("[data-act]");
+      if (el && el.tagName !== "SELECT" && el.type !== "checkbox") ACTIONS[el.dataset.act]?.(el);
+    });
+    root.addEventListener("change", (e) => {
+      const el = e.target.closest("[data-act]");
+      if (el && (el.tagName === "SELECT" || el.type === "checkbox")) ACTIONS[el.dataset.act]?.(el);
+    });
+
     $("logout").addEventListener("click", async () => { await api("/api/auth/logout", { method: "POST" }); location.href = "/"; });
     $("menuBtn").addEventListener("click", () => setNav($("sidebar").classList.toggle("open")));
     $("topAction").addEventListener("click", (e) => { e.preventDefault(); go("repos"); });
 
-    document.querySelectorAll(".nav-item").forEach((el) => el.addEventListener("click", () => go(el.dataset.view)));
+    document.querySelectorAll(".nav-item").forEach((el) => {
+      // Reachable without a mouse.
+      el.setAttribute("role", "button");
+      el.tabIndex = 0;
+      el.addEventListener("click", () => go(el.dataset.view));
+      el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(el.dataset.view); } });
+    });
     window.addEventListener("hashchange", () => go(location.hash.slice(1) || "overview", true));
 
     // Returning from the GitHub App install flow. The server handles the real
@@ -101,7 +126,12 @@
     if (q.has("error")) {
       const err = q.get("error");
       history.replaceState(null, "", "/app#repos");
-      setTimeout(() => toast(err === "github_state" ? "That GitHub link had expired. Try connecting again." : `GitHub: ${err}`), 400);
+      const said = {
+        github_state: "That GitHub link had expired. Try connecting again.",
+        github_unconfigured: "GitHub is not set up on this deployment yet.",
+        recovering: "Cavix is still starting up. Try again in a minute.",
+      };
+      setTimeout(() => toast(said[err] || `GitHub: ${err}`), 400);
       go("repos", true);
       return;
     }
@@ -110,14 +140,20 @@
 
   function go(view, fromHash) {
     if (!VIEWS[view]) view = "overview";
-    if (!fromHash) location.hash = view;
+    if (!fromHash && location.hash !== `#${view}`) { location.hash = view; return; } // hashchange brings us back
     document.querySelectorAll(".nav-item").forEach((el) => el.classList.toggle("active", el.dataset.view === view));
     $("viewTitle").textContent = VIEWS[view].title;
     $("viewCrumb").textContent = VIEWS[view].crumb;
     $("sidebar").classList.remove("open");
     setNav(false);
+    // A fresh pane per visit, handed to the page that draws in it. One that is
+    // slow to load then finishes into a pane nobody is looking at any more,
+    // instead of over the page they moved on to.
+    const content = document.createElement("div");
+    content.style.display = "contents";
     content.innerHTML = `<div class="empty">Loading…</div>`;
-    VIEWS[view].render().catch((err) => {
+    root.replaceChildren(content);
+    VIEWS[view].render(content).catch((err) => {
       // Any page that needed GitHub and found the connection dead offers the way
       // back, rather than showing the raw API error it used to.
       content.innerHTML = err.reconnect ? connectHero(err.message) : `<div class="empty">${esc(err.message)}</div>`;
@@ -145,10 +181,10 @@
       SEV_ROWS.map((r) => ({ label: r.key, mark: r.mark, color: r.color, value: bySeverity[r.key] || 0 })),
     );
 
-  async function renderOverview() {
+  async function renderOverview(content) {
     const [s, a] = await Promise.all([
-      api(`/api/orgs/${org}/stats`),
-      api(`/api/orgs/${org}/analytics?days=30`),
+      api(`/api/orgs/${encodeURIComponent(org)}/stats`),
+      api(`/api/orgs/${encodeURIComponent(org)}/analytics?days=30`),
     ]);
 
     content.innerHTML = `
@@ -175,8 +211,8 @@
       <div class="panel">
         <div class="panel-head"><h2>Getting started</h2><span class="sub">${s.reposConnected} repositor${s.reposConnected === 1 ? "y" : "ies"} connected</span></div>
         <div class="panel-body">
-          <div class="settings-row"><div><div class="sr-label">1 · Add your AI key (BYOK)</div><div class="sr-desc">Plug in your Claude, GPT, or Gemini key so reviews can run.</div></div><button class="btn btn-soft btn-sm" onclick="location.hash='byok'">Add key</button></div>
-          <div class="settings-row"><div><div class="sr-label">2 · Connect a repository</div><div class="sr-desc">Point Cavix at a repo to start reviewing its pull requests.</div></div><button class="btn btn-soft btn-sm" onclick="location.hash='repos'">Connect repo</button></div>
+          <div class="settings-row"><div><div class="sr-label">1 · Add your AI key (BYOK)</div><div class="sr-desc">Plug in your Claude, GPT, or Gemini key so reviews can run.</div></div><button class="btn btn-soft btn-sm" data-go="byok">Add key</button></div>
+          <div class="settings-row"><div><div class="sr-label">2 · Connect a repository</div><div class="sr-desc">Point Cavix at a repo to start reviewing its pull requests.</div></div><button class="btn btn-soft btn-sm" data-go="repos">Connect repo</button></div>
           <div class="settings-row"><div><div class="sr-label">3 · Open a pull request</div><div class="sr-desc">Cavix reviews it automatically and posts a ✓/✗ check.</div></div><a class="btn btn-soft btn-sm" href="https://github.com" target="_blank">Open GitHub</a></div>
         </div>
       </div>`;
@@ -227,7 +263,7 @@
     </details>`;
   }
 
-  async function renderReviews() {
+  async function renderReviews(content) {
     const reviews = await api(`/api/reviews?org=${encodeURIComponent(org)}`);
     if (!reviews.length) {
       content.innerHTML = `
@@ -235,7 +271,7 @@
           <div class="big">●</div>
           <div><b>No reviews yet.</b></div>
           <div style="margin-top:6px">Connect a repository and open a pull request. Every review Cavix posts shows up here with its findings.</div>
-          <div style="margin-top:16px"><button class="btn btn-soft btn-sm" onclick="location.hash='repos'">Connect a repository</button></div>
+          <div style="margin-top:16px"><button class="btn btn-soft btn-sm" data-go="repos">Connect a repository</button></div>
         </div>`;
       return;
     }
@@ -248,14 +284,14 @@
         const source = f.immutable ? `<span class="badge badge-policy">policy</span>` : `<span class="badge">${esc(f.source)}</span>`;
         const verified = f.verified ? `<span class="badge badge-verified">✓ verified</span>` : "";
         const decided = f.decision ? `<span class="decided ${esc(f.decision.state)}">${esc(f.decision.state)} by ${esc(f.decision.user)}</span>` : "";
-        const actions = f.decision ? decided : `
-          <button class="btn btn-soft btn-sm" onclick="cavixDecide('${esc(f.id)}','accepted',this)">Accept</button>
-          <button class="btn btn-danger btn-sm" onclick="cavixDecide('${esc(f.id)}','rejected',this)">Reject</button>`;
+        const actions = f.decision ? decided : !canDecide() ? "" : `
+          <button class="btn btn-soft btn-sm" data-act="decide" data-id="${esc(f.id)}" data-state="accepted">Accept</button>
+          <button class="btn btn-danger btn-sm" data-act="decide" data-id="${esc(f.id)}" data-state="rejected">Reject</button>`;
         return `<div class="finding" data-fid="${esc(f.id)}">
           ${sevBadge(f.severity)}
           <div class="f-body">
             <div class="f-title">${esc(f.title)}</div>
-            <div class="f-loc">${esc(f.path)}:${f.line}</div>
+            <div class="f-loc">${esc(f.path)}:${Number(f.line)}</div>
             <div class="f-tags">${source}${verified}<span class="badge">${esc(f.category)}</span></div>
           </div>
           <div class="f-actions">${actions}</div>
@@ -296,8 +332,8 @@
     }).join("");
   }
 
-  // exposed for inline onclick
-  window.cavixDecide = async function (id, state, btn) {
+  async function decide(btn) {
+    const { id, state } = btn.dataset;
     try {
       // The server attributes the decision to the signed-in session, so the
       // label here comes back from it rather than being guessed client-side.
@@ -307,94 +343,83 @@
       row.innerHTML = `<span class="decided ${esc(state)}">${esc(state)} by ${esc(who)}</span>`;
       toast(`Finding ${state}, Cavix will learn from this`);
     } catch (e) { toast(e.message); }
-  };
+  }
 
-  // ---------- SAMPLE REVIEW (live preview of the configured comment) ----------
+  // ---------- SAMPLE REVIEW (live preview of the configured comments) ----------
   //
   // This has to match what the orchestrator's poster actually renders. If you
-  // change the shape of the posted review, change it here too — a preview that
+  // change the shape of the posted review, change it here too: a preview that
   // has drifted from reality is worse than no preview.
-  async function renderSample() {
-    const s = await api(`/api/orgs/${org}/settings`);
+  //
+  // Four surfaces, in the order a reader meets them: the summary in the pull
+  // request description, the walkthrough comment, the review comment, and the
+  // comments on the lines at fault.
+  async function renderSample(content) {
+    const s = await api(`/api/orgs/${encodeURIComponent(org)}/settings`);
     const rs = s.reviewSections || {};
     const pm = s.preMergeChecks || { enabled: false, rules: [] };
-    // Compile status is needed here too — landing on this page directly must not
-    // show an uncompilable rule as a passing check.
+    // Compile status is needed here too: landing on this page directly must not
+    // show a rule that cannot run as a passing check.
     if (pm.enabled && pm.rules.length) {
       settingsRules = [...pm.rules];
       await checkRuleCompilation();
     }
-    const toneBlurb = {
-      concise: "Refund flow refactor. One verified high-severity issue; one nit suppressed.",
-      detailed: "This PR refactors the refund flow and adds retry handling to the payments service. One high-severity correctness issue was verified (double-refund on webhook retry) and one nit was suppressed as unverifiable.",
-      educational: "This PR refactors the refund flow. Idempotency matters here because payment webhooks can be delivered more than once, so a non-guarded refund path can charge twice. One verified high-severity issue was found and one nit suppressed.",
-      assertive: "Refactors the refund flow. There is a verified double-refund on webhook retry that must be fixed before merge. One nit was suppressed.",
-      chill: "Nice refund flow cleanup! One thing worth a look: a double-refund on retries (verified). Skipped a tiny nit, nothing blocking.",
+    const walkthroughText = {
+      concise: "Refund flow refactor with Stripe retry handling.",
+      detailed: "Refactors the refund flow and adds Stripe retry handling to the payments service. Refunds are issued against the original charge, and the webhook handler now accepts repeat deliveries of the same event.",
+      educational: "Refactors the refund flow. Payment webhooks can be delivered more than once, so the handler has to be safe to run twice, which is what the new retry handling is for.",
+      assertive: "Refactors the refund flow and adds Stripe retry handling. The refund path must stay safe to run twice.",
+      chill: "Nice clean-up of the refund flow, with Stripe retries handled along the way.",
     };
+    const explanation = {
+      concise: "A repeat webhook delivery reaches this call again and issues a second refund.",
+      detailed: "Stripe delivers a webhook again whenever the first attempt is slow to answer. Nothing here checks whether this refund was already issued, so the second delivery reaches the same call and the customer is refunded twice.",
+      educational: "Webhooks are delivered at least once, not exactly once. An operation that moves money has to be idempotent: doing it twice must have the same effect as doing it once. This one is not, so a repeat delivery refunds the customer again.",
+      assertive: "A repeat webhook delivery issues a second refund. Guard this before merging.",
+      chill: "Heads up: if Stripe sends this webhook twice, the customer gets refunded twice. A small guard sorts it.",
+    };
+    const say = (t) => esc(t[s.tone] || t.concise);
 
-    // Where the summary block lands is itself a setting.
-    const target = s.summaryInDescription ? "pull request description" : "review comment";
-
-    // The walkthrough is bullets, not a table. No line counts (GitHub prints
-    // those a few pixels above) and no finding counts: the description has to
-    // still be true after the author pushes a fix, and a count is not.
-    const walkthrough = rs.changedFiles ? `<h4>What Changed</h4><ul class="wt-list">
-        <li><code>services/payments/refund.ts</code> · Add idempotency guard before issuing a refund</li>
-        <li><code>services/payments/webhook.ts</code> · Handle Stripe retry deliveries</li>
-        <li><code>test/refund.test.ts</code> · New retry regression test</li></ul>` : "";
-
-    // The verdict callout, the same alert GitHub renders at the top of the post.
-    // It lives on the review COMMENT, never in the description.
-    const verdict = `<div class="gh-alert warning">
-        <div class="ga-title">2 findings across 1 file</div>
-        <div class="ga-body"><span class="badge badge-high">● 1 high</span> <span class="badge badge-low">● 1 low</span>${s.requestChangesOnFail ? ` · <b>changes requested</b>` : ""}</div>
-      </div>`;
-
-    // The description block: what the change does, and nothing about what is
-    // wrong with it. Findings get fixed within the hour and the author cannot
-    // edit Cavix's block to correct a stale count, so none of that goes here.
-    const summaryCard = (rs.summary || rs.changedFiles) ? `
+    const card = (label, body) => `
       <div class="summary-card" style="margin-bottom:18px">
-        <div class="sc-head"><span class="logo-mark" style="width:22px;height:22px;font-size:12px"><img class="lm-svg" src="/cavix-mark.svg?v=13" alt="" aria-hidden="true"></span><span class="who">cavix</span> <span class="badge">${esc(target)}</span> <span class="ago">preview</span></div>
-        <div class="sc-body">
-          ${rs.summary ? `<h4>Summary</h4><p>${esc(toneBlurb[s.tone] || toneBlurb.concise)}</p>` : ""}
-          ${walkthrough}
-        </div>
-      </div>` : "";
+        <div class="sc-head"><span class="logo-mark" style="width:22px;height:22px;font-size:12px"><img class="lm-svg" src="/cavix-mark.svg?v=52" alt="" aria-hidden="true"></span><span class="who">cavix</span> <span class="badge">${label}</span> <span class="ago">preview</span></div>
+        <div class="sc-body">${body}</div>
+      </div>`;
+    const fold = (title, body, open) =>
+      `<details${open ? " open" : ""} style="margin:10px 0"><summary class="sr-desc" style="cursor:pointer">${title}</summary><div style="padding:10px 0 0 16px">${body}</div></details>`;
 
-    // The Review Scope & Effort module: the block that opens the review comment.
-    // Every row is a measurement, never an estimate dressed up as one, so a row
-    // with no data behind it simply is not here.
-    const scopeCard = rs.reviewEffort ? `
-      <div class="scope-strip">
-        <span class="sbadge sb-sev">Security · 1 high</span>
-        ${s.verifyFindings ? `<span class="sbadge sb-ok">Execution Proof · 1 verified</span>` : ""}
-        <span class="sbadge sb-ok">Confidence · 86%</span>
-        <span class="sbadge">Review Effort · 3 of 5</span>
-      </div>
-      <h4 style="margin-top:14px">● Review Scope &amp; Effort</h4>
-      <table class="changes-table"><thead><tr><th></th><th>Signal</th><th>Reading</th></tr></thead><tbody>
-        <tr><td>○</td><td style="font-family:var(--font)"><b>Deep Scan</b></td><td>2 subsystems traversed · 9 changed regions · TypeScript</td></tr>
-        <tr><td>○</td><td style="font-family:var(--font)"><b>Symbol Scope</b></td><td><code>issueRefund</code>, <code>onWebhook</code></td></tr>
-        <tr><td><span class="mark-att">●</span></td><td style="font-family:var(--font)"><b>Security Gate</b></td><td><span class="mark-high">●</span> 1 exposure, highest <b>high</b></td></tr>
-        ${s.verifyFindings ? `<tr><td><span class="mark-ok">●</span></td><td style="font-family:var(--font)"><b>Execution Proof</b></td><td>1 of 2 findings reproduced in a sealed sandbox, 1 discarded as unreproducible</td></tr>` : ""}
-        <tr><td>○</td><td style="font-family:var(--font)"><b>Confidence Score</b></td><td>●●●●○ 86% mean across the findings below</td></tr>
-        <tr><td>○</td><td style="font-family:var(--font)"><b>Review Effort</b></td><td>●●●○○ <b>3 of 5</b>, a focused read</td></tr>
-      </tbody></table>
-      <div style="height:18px"></div>` : "";
+    const notes = `
+      <ul class="sr-desc" style="line-height:1.9;margin-left:18px">
+        <li><b>New features</b><ul style="margin-left:18px"><li>Refunds now handle repeat Stripe deliveries.</li></ul></li>
+        <li><b>Tests</b><ul style="margin-left:18px"><li>Added a regression test for a retried refund.</li></ul></li>
+      </ul>`;
+    // Off, the summary moves into the walkthrough comment, folded.
+    const descriptionCard = rs.summary && s.summaryInDescription
+      ? card("pull request description", `<h4>Summary by Cavix</h4>${notes}`)
+      : "";
 
-    // The gate panel only exists if the owner turned it on and wrote rules.
-    const gateCard = (pm.enabled && pm.rules.length) ? `
-      <div class="premerge" style="margin-bottom:18px">
-        <div class="pm-head"><div><b>Pre-merge Checks</b> <span class="badge badge-policy">your org's rules</span></div>
+    const walkthroughCard = card("walkthrough comment", `
+      <h4>Walkthrough</h4><p>${say(walkthroughText)}</p>
+      ${rs.changedFiles ? `<h4>Changes</h4>
+        <table class="changes-table"><thead><tr><th>Cohort / File(s)</th><th>Summary</th></tr></thead><tbody>
+          <tr><td><b>Refund flow</b><br><code>services/payments/refund.ts</code><br><code>services/payments/webhook.ts</code></td><td>Issues the refund against the original charge and accepts repeat deliveries.</td></tr>
+          <tr><td><b>Tests</b><br><code>test/refund.test.ts</code></td><td>Covers a refund that is retried.</td></tr>
+        </tbody></table>` : ""}
+      ${rs.sequenceDiagram ? `<h4>Sequence Diagram(s)</h4><p class="t-faint">Stripe → webhook.ts → refund.ts → Stripe, drawn as a diagram. It appears only when the change crosses more than one file.</p>` : ""}
+      ${rs.reviewEffort ? `<h4>Estimated code review effort</h4><p>🎯 3 (Moderate) | ⏱️ ~20 minutes</p>` : ""}
+      <h4>Pre-merge checks</h4>${fold("✅ Passed checks (2)", `<div class="sr-desc">Title check · Description check</div>`)}
+      ${rs.summary && !s.summaryInDescription ? fold("📝 Summary by Cavix", notes) : ""}`);
+
+    // Your organization's rules, reported on the review itself. Three states,
+    // not two: an unknown compile status means the answer has not arrived, and
+    // showing that as a pass is the one thing a gate preview must never do.
+    const gate = pm.enabled && pm.rules.length ? `
+      <div class="premerge" style="margin:14px 0">
+        <div class="pm-head"><div><b>Pre-merge checks</b> <span class="badge badge-policy">your org's rules</span></div>
           <span class="badge ${s.requestChangesOnFail ? "badge-high" : ""}">${s.requestChangesOnFail ? "a failure blocks merge" : "reporting only"}</span></div>
         ${pm.rules.slice(0, 4).map((r) => {
-          // Three states, not two: an unknown compile status means we have not
-          // heard back yet, and showing that as a pass is the one thing a gate
-          // preview must never do.
           const c = ruleCompile[r];
           const state = !c ? "pending" : c.ok ? "pass" : "skipped";
-          // Same glyphs the poster uses on the pull request: pass, fail, did not run.
           const ico = { pending: "…", pass: "✓", skipped: "○" }[state];
           const sub = {
             pending: "checking whether this compiles into a check…",
@@ -405,24 +430,22 @@
         }).join("")}
       </div>` : "";
 
-    const findingsCard = `
-      <div class="summary-card" style="margin-bottom:18px">
-        <div class="sc-head"><span class="logo-mark" style="width:22px;height:22px;font-size:12px"><img class="lm-svg" src="/cavix-mark.svg?v=13" alt="" aria-hidden="true"></span><span class="who">cavix</span> <span class="badge">review comment</span> <span class="ago">preview</span></div>
-        <div class="sc-body">
-          ${scopeCard}
-          ${verdict}
-          <h4>Findings</h4>
-          <div class="gh-alert warning">
-            <div class="ga-title">Fix these first</div>
-            <div class="ga-body"><span class="mark-high">●</span> <b>Refund can double-apply on retry</b> · <code>services/payments/refund.ts</code> line 87</div>
-          </div>
-          <h4><span class="mark-high">●</span> services/payments/refund.ts · 2 findings</h4>
-          <table class="changes-table"><thead><tr><th></th><th>Line</th><th>Finding</th><th>Detail</th></tr></thead><tbody>
-            <tr><td><span class="mark-high">●</span></td><td>87</td><td style="font-family:var(--font)"><b>Refund can double-apply on retry</b>${rs.proof ? ` <span class="mark-ok">●</span>` : ""}<div class="t-faint">high · correctness · confidence 86%</div></td><td>${rs.inlineFindings ? "› inline" : "▾ below"}</td></tr>
-            <tr><td>●</td><td>12</td><td style="font-family:var(--font)"><b>Duplicated retry constant</b><div class="t-faint">low · maintainability · confidence 52%</div></td><td>${rs.inlineFindings ? "› inline" : "▾ below"}</td></tr>
-          </tbody></table>
-        </div>
-      </div>`;
+    const proof = rs.proof && s.verifyFindings ? fold("🔬 Execution proof: the bug reproduced in a sealed sandbox", `<div class="cc-proof"><span class="t-key">[repro]</span>     node --test refund.retry.test.mjs → <span class="t-bad">exit 1</span>  <span class="t-dim">bug reproduced</span>
+<span class="t-key">[after-fix]</span> node --test refund.retry.test.mjs → <span class="t-ok">exit 0</span>  <span class="t-dim">suggested fix resolves it</span>
+<span class="t-key">[suite]</span>     node --test                       → <span class="t-ok">exit 0</span>  <span class="t-dim">existing suite still green</span></div>`, true) : "";
+    const blocks = s.requestChangesOnFail && (s.failOn || []).includes("high");
+    const labels = `<div class="t-faint" style="margin-bottom:10px">⚠️ Potential issue | 🟠 Major${s.verifyFindings ? " | 🔬 Verified" : ""}</div>`;
+    const finding = `${labels}<b>Refund can double-apply on retry.</b><p style="margin:8px 0">${say(explanation)}</p>${proof}`;
+
+    const reviewCard = card("review comment", `
+      <p><b>Actionable comments posted: 1</b></p>
+      ${blocks ? `<div class="gh-alert warning"><div class="ga-title">Changes requested</div><div class="ga-body">1 high finding has to be resolved before this can merge.</div></div>` : ""}
+      ${rs.inlineFindings ? "" : fold("⚠️ Review comments (1)", `<div class="t-faint" style="margin-bottom:8px"><code>services/payments/refund.ts</code> line 87</div>${finding}`, true)}
+      ${gate}
+      ${fold("🧹 Nitpick comments (1)", `<div class="sr-desc"><code>services/payments/refund.ts</code> line 12: duplicated retry constant.</div>`)}
+      ${fold("🤖 Prompt for all review comments with AI agents", `<div class="sr-desc">Every finding as one instruction, ready to paste into a coding agent.</div>`)}
+      <div class="gh-alert"><div class="ga-title">Fix with Cavix</div><div class="ga-body">Comment <code>@cavixcode fix</code> and Cavix opens a draft pull request that applies the suggested fix.</div></div>
+      ${fold("📜 Review details", `<div class="sr-desc">Model, commits, files read, analysis run and what was verified.</div>`)}`);
 
     const inlineCard = rs.inlineFindings ? `
       <div class="cr-window">
@@ -432,28 +455,19 @@
 <div class="cr-line add"><span class="ln">87</span><span class="k">  if</span> (!refund.<span class="f">isSettled</span>(id)) <span class="k">await</span> charge.<span class="f">refund</span>(amount)</div>
         </div>
         <div class="cr-comment">
-          <div class="cc-head"><span class="logo-mark" style="width:22px;height:22px;font-size:12px"><img class="lm-svg" src="/cavix-mark.svg?v=13" alt="" aria-hidden="true"></span><span class="cc-bot">cavix</span>${rs.proof ? `<span class="badge badge-verified">● verified</span>` : ""}<span class="badge badge-high">high</span></div>
-          <div class="cc-body"><b><span class="mark-high">●</span> Refund can double-apply on retry</b>
-            <div class="t-faint" style="margin:4px 0 8px">${rs.proof ? "● verified · " : ""}high · correctness · confidence 86%</div>
-            On a webhook re-delivery this path issues a second refund.</div>
-          ${rs.proof ? `<div class="cc-proof"><b style="font-family:var(--font)">● Execution proof.</b> Reproduced in a sealed sandbox:
-
-<span class="t-purple">[repro]</span>     node --test refund.retry.test.mjs → <span class="t-red">exit 1</span>  bug reproduced
-<span class="t-purple">[after-fix]</span> node --test refund.retry.test.mjs → <span class="t-green">exit 0</span>  fix resolves it
-<span class="t-purple">[suite]</span>     node --test                      → <span class="t-green">exit 0</span>  suite still green</div>` : ""}
+          <div class="cc-head"><span class="logo-mark" style="width:22px;height:22px;font-size:12px"><img class="lm-svg" src="/cavix-mark.svg?v=52" alt="" aria-hidden="true"></span><span class="cc-bot">cavix</span></div>
+          <div class="cc-body">${finding}</div>
+          ${fold("📝 Committable suggestion", `<div class="sr-desc">One click on GitHub and GitLab applies exactly the lines above.</div>`)}
+          ${fold("🤖 Prompt for AI Agents", `<div class="sr-desc">This finding as an instruction for a coding agent.</div>`)}
         </div>
       </div>` : "";
 
-    const verifyNote = s.verifyFindings
-      ? `Findings are reproduced in a sandbox before posting; anything that can't be reproduced is dropped.`
-      : `Verification is <b>off</b>, so findings post unproven and nothing gets suppressed.`;
-
     content.innerHTML = `
-      <div class="panel"><div class="panel-body" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
-        <div><div class="sr-label">What Cavix will post on a pull request</div><div class="sr-desc">Built live from your Review settings. Tone: <b>${esc(s.tone)}</b> · summary goes in the <b>${esc(target)}</b>. ${verifyNote}</div></div>
-        <a class="btn btn-soft btn-sm" onclick="location.hash='settings'">Edit structure &amp; tone</a>
+      <div class="panel"><div class="panel-body" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div><div class="sr-label">This is what Cavix posts with your current settings</div><div class="sr-desc">The code is made up; the layout, sections and <b>${esc(s.tone)}</b> tone are yours. ${s.verifyFindings ? "Findings are run in a sandbox first, and one the code disproves is dropped." : "Verification is <b>off</b>, so findings post without being run first."}</div></div>
+        <a class="btn btn-soft btn-sm" href="#settings">Edit structure &amp; tone</a>
       </div></div>
-      <div style="max-width:860px">${summaryCard}${gateCard}${findingsCard}${inlineCard}</div>`;
+      <div style="max-width:860px">${descriptionCard}${walkthroughCard}${reviewCard}${inlineCard}</div>`;
   }
 
   // ---------- REPOS (GitHub App installations → per-repo enable toggles) ----------
@@ -473,7 +487,7 @@
       </div></div>`;
   }
 
-  async function renderRepos() {
+  async function renderRepos(content) {
     const status = await api(`/api/github/status`);
 
     // Real mode but no usable credential → prompt to connect (or reconnect).
@@ -502,7 +516,7 @@
       const scope = o.repositorySelection === "all"
         ? `all repositories, including ones added later`
         : `${o.repos.length} ${o.repos.length === 1 ? "repository" : "repositories"} selected`;
-      const rows = o.repos.length ? o.repos.map((r) => `
+      const rows = o.unavailable ? `<div class="empty" style="padding:24px">GitHub did not answer for this account. Reload the page in a moment.</div>` : o.repos.length ? o.repos.map((r) => `
         <div class="repo-row">
           <div class="r-ico">${r.private ? ic("lock") : ic("repos")}</div>
           <div class="r-main">
@@ -510,7 +524,7 @@
             <div class="r-desc">${esc(r.description || "No description")}</div>
           </div>
           ${r.language ? `<span class="r-lang">${esc(r.language)}</span>` : ""}
-          <label class="switch"><input type="checkbox" ${r.enabled ? "checked" : ""} onchange="cavixToggleRepo('${esc(r.fullName)}', ${!r.private}, this)"><span class="slider"></span></label>
+          <label class="switch"><input type="checkbox" aria-label="Review ${esc(r.fullName)}" data-act="toggleRepo" data-repo="${esc(r.fullName)}" data-private="${!!r.private}"${r.enabled ? " checked" : ""}${canManage() ? "" : " disabled"}><span class="slider"></span></label>
         </div>`).join("") : `<div class="empty" style="padding:24px">Cavix has access to no repositories here. <a href="${esc(o.manageUrl || connectUrl)}" target="_blank" rel="noopener">Choose repositories on GitHub ↗</a></div>`;
       return `<div class="panel">
         <div class="panel-head">
@@ -541,15 +555,21 @@
       ${banner}
       ${orgCards || `<div class="empty" style="padding:40px">No organizations found.</div>`}`;
   }
-  window.cavixToggleRepo = async function (fullName, isPublic, el) {
+  async function toggleRepo(el) {
+    const fullName = el.dataset.repo;
+    const on = el.checked;
+    // One change at a time per switch, or a quick double click ends with the
+    // switch showing one thing and Cavix doing the other.
+    el.disabled = true;
     try {
-      if (el.checked) { await api(`/api/github/repos`, { method: "POST", body: JSON.stringify({ fullName, private: !isPublic }) }); toast(`Enabled ${fullName}`); }
+      if (on) { await api(`/api/github/repos`, { method: "POST", body: JSON.stringify({ fullName, private: el.dataset.private === "true" }) }); toast(`Enabled ${fullName}`); }
       else { await api(`/api/github/repos?fullName=${encodeURIComponent(fullName)}`, { method: "DELETE" }); toast(`Disabled ${fullName}`); }
-    } catch (e) { el.checked = !el.checked; toast(e.message); }
-  };
+    } catch (e) { el.checked = !on; toast(e.message); }
+    el.disabled = false;
+  }
 
   // ---------- PROVEN FEED ----------
-  async function renderFeed() {
+  async function renderFeed(content) {
     const feed = await api(`/api/feed/proven`);
     if (!feed.length) {
       content.innerHTML = `<div class="empty">No proven catches yet. Verified findings from opted-in public repositories appear here.</div>`;
@@ -564,7 +584,7 @@
   // ---------- BYOK ----------
   const PROVIDERS = { anthropic: "Anthropic (Claude)", openai: "OpenAI (GPT)", google: "Google (Gemini)", selfhosted: "Self-hosted / open model" };
   const MODELS = {
-    anthropic: ["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5", "claude-opus-4-8", "claude-sonnet-4-6"],
+    anthropic: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5", "claude-opus-4-8", "claude-sonnet-4-6"],
     openai: ["gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4o", "o4-mini"],
     google: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
     selfhosted: ["llama-3.1-70b-instruct", "qwen2.5-coder-32b", "deepseek-coder-v2", "mistral-large"],
@@ -594,7 +614,7 @@
   async function loadModels(provider) {
     liveModels = null; liveNote = "";
     try {
-      const r = await api(`/api/orgs/${org}/models?provider=${encodeURIComponent(provider)}`);
+      const r = await api(`/api/orgs/${encodeURIComponent(org)}/models?provider=${encodeURIComponent(provider)}`);
       if (r.source === "live" && r.models.length) liveModels = r.models;
       else liveNote = r.reason || "";
     } catch (e) { liveNote = e.message; }
@@ -604,8 +624,8 @@
     if (liveNote) return `<span class="sr-desc">Showing the built-in list. ${esc(liveNote)}</span>`;
     return `<span class="sr-desc">Save an API key to see the models it unlocks.</span>`;
   }
-  async function renderByok() {
-    const s = await api(`/api/orgs/${org}/settings`);
+  async function renderByok(content) {
+    const s = await api(`/api/orgs/${encodeURIComponent(org)}/settings`);
     await loadModels(s.llmProvider);
     const status = s.apiKeyFingerprint
       ? `<div class="key-box"><code>${esc(s.apiKeyFingerprint)}</code><span class="badge badge-verified">active</span></div>
@@ -636,11 +656,14 @@
         </div>
       </div>`;
 
+    if (!canManage()) return readOnly(content, "Only an owner or admin can change the provider, model or key.");
     const providerSel = $("provider"), modelSel = $("model");
     providerSel.addEventListener("change", async () => {
       $("modelsHint").innerHTML = `<span class="sr-desc">Checking which models your key can use…</span>`;
-      await loadModels(providerSel.value);
-      const first = modelList(providerSel.value)[0];
+      const provider = providerSel.value;
+      await loadModels(provider);
+      if (providerSel.value !== provider) return; // changed again while this loaded
+      const first = modelList(provider)[0];
       modelSel.innerHTML = modelOptions(providerSel.value, first && first.id);
       $("modelsHint").innerHTML = modelsHint(providerSel.value);
       toggleCustom();
@@ -651,20 +674,20 @@
     $("saveModel").addEventListener("click", async () => {
       const model = modelSel.value === "__custom__" ? $("customModel").value.trim() : modelSel.value;
       if (!model) return toast("Enter a model id");
-      try { await api(`/api/orgs/${org}/settings`, { method: "PUT", body: JSON.stringify({ llmProvider: providerSel.value, llmModel: model }) }); toast("Provider & model saved"); }
+      try { await api(`/api/orgs/${encodeURIComponent(org)}/settings`, { method: "PUT", body: JSON.stringify({ llmProvider: providerSel.value, llmModel: model }) }); toast("Provider & model saved"); }
       catch (e) { toast(e.message); }
     });
     $("saveKey").addEventListener("click", async () => {
       const key = $("apiKey").value.trim();
       if (!key) return toast("Paste a key first");
-      try { await api(`/api/orgs/${org}/apikey`, { method: "POST", body: JSON.stringify({ apiKey: key }) }); toast("Key saved securely"); go("byok"); }
+      try { await api(`/api/orgs/${encodeURIComponent(org)}/apikey`, { method: "POST", body: JSON.stringify({ apiKey: key }) }); toast("Key saved securely"); go("byok"); }
       catch (e) { toast(e.message); }
     });
   }
 
   // ---------- REVIEW SETTINGS ----------
-  async function renderSettings() {
-    const s = await api(`/api/orgs/${org}/settings`);
+  async function renderSettings(content) {
+    const s = await api(`/api/orgs/${encodeURIComponent(org)}/settings`);
     const toggle = (key, label, desc, checked) => `
       <div class="settings-row"><div><div class="sr-label">${label}</div><div class="sr-desc">${desc}</div></div>
       <label class="switch"><input type="checkbox" data-key="${key}"${checked ? " checked" : ""}><span class="slider"></span></label></div>`;
@@ -703,7 +726,7 @@
 
     content.innerHTML = `
       <div class="panel">
-        <div class="panel-head"><h2>Automation</h2><span class="sub">These mirror your <code>.cavix.yaml</code></span></div>
+        <div class="panel-head"><h2>Automation</h2><span class="sub">A <code>.cavix.yaml</code> in a repository overrides these for that repository</span></div>
         <div class="panel-body" style="padding-top:6px">
           ${toggle("autoReview", "Auto-review pull requests", "Review automatically on open and every push.", s.autoReview)}
           ${toggle("reviewDraftPRs", "Review draft PRs", "Also review pull requests still marked as draft.", s.reviewDraftPRs)}
@@ -715,7 +738,7 @@
         <div class="panel-head"><div><h2>Proof &amp; placement</h2><span class="sub">What Cavix does before it speaks, and where it speaks</span></div></div>
         <div class="panel-body" style="padding-top:6px">
           ${toggle("verifyFindings", "Execution-grounded verification", "Reproduce each significant finding by running your code in a sealed, network-less sandbox before posting it, and drop the ones that don't reproduce. Turning this off is faster and cheaper, but every finding becomes a claim instead of a fact.", s.verifyFindings)}
-          ${toggle("summaryInDescription", "Put the summary in the PR description", "The summary and file-by-file walkthrough are written into the pull request description, below whatever the author wrote. Off keeps them in the review comment instead.", s.summaryInDescription)}
+          ${toggle("summaryInDescription", "Put the summary in the PR description", "A short list of what the change brings is written into the pull request description, below whatever the author wrote. Off keeps it in the walkthrough comment instead.", s.summaryInDescription)}
         </div>
       </div>
       <div class="panel">
@@ -730,14 +753,14 @@
         </div>
       </div>
       <div class="panel">
-        <div class="panel-head"><div><h2>Review comment structure</h2><span class="sub">What the posted PR review includes</span></div><a class="btn btn-soft btn-sm" onclick="location.hash='sample'">Preview</a></div>
+        <div class="panel-head"><div><h2>Review comment structure</h2><span class="sub">What the posted PR review includes</span></div><a class="btn btn-soft btn-sm" data-go="sample">Preview</a></div>
         <div class="panel-body" style="padding-top:6px">
-          ${rsToggle("summary", "Summary", "A plain-English description of what the change does.")}
-          ${rsToggle("changedFiles", "Changed-files walkthrough", "A bullet for every changed file saying what it now does, in the pull request description.")}
-          ${rsToggle("reviewEffort", "Review Scope &amp; Effort", "The module that opens the review comment: how far the scan reached, what the security and policy gates read, how much of it was proven by execution, and a 1 to 5 estimate of the review left to do.")}
+          ${rsToggle("summary", "Summary", "A plain-English list of what the change brings.")}
+          ${rsToggle("changedFiles", "Changed-files table", "The changed files grouped by purpose, one line on each group, in the walkthrough comment.")}
+          ${rsToggle("reviewEffort", "Review effort", "A 1 to 5 estimate, with minutes, of how long a person will need to review the change.")}
           ${rsToggle("inlineFindings", "Inline findings", "Line-level comments with severity and one-click suggestions. Off moves every explanation into the review comment instead.")}
           ${rsToggle("proof", "Verification proof", "The sandbox transcript, commands and exit codes, that proves a verified finding.")}
-          ${rsToggle("sequenceDiagram", "Call-flow diagram", "A Mermaid sequence diagram of the call path your change sits on, traced from the resolved call graph and drawn in the pull request description. Only appears when the change crosses more than one file, because a sequence diagram of one file is a list.")}
+          ${rsToggle("sequenceDiagram", "Call-flow diagram", "A Mermaid sequence diagram of the call path your change sits on, drawn in the walkthrough comment. Only appears when the change crosses more than one file, because a sequence diagram of one file is a list.")}
           ${rsSoon("Labels &amp; linked issues", "Auto labels and linked tickets (Jira / Linear).")}
         </div>
       </div>
@@ -777,6 +800,7 @@
       </div>
       <button class="btn btn-primary" id="saveSettings">Save settings</button>`;
 
+    if (!canManage()) readOnly(content, "Only an owner or admin can change these settings.");
     pfInc = [...(pf.include || [])]; pfExc = [...(pf.exclude || [])]; settingsRules = [...(pm.rules || [])];
     repaintSettings();
     checkRuleCompilation();
@@ -804,7 +828,7 @@
       // move it. Sending it from a free workspace would earn a 403 and fail the
       // whole save, taking every other setting on the page down with it.
       if ($("prLimit")) patch.reviewsPerPullRequest = Number($("prLimit").value);
-      try { await api(`/api/orgs/${org}/settings`, { method: "PUT", body: JSON.stringify(patch) }); toast("Settings saved"); }
+      try { await api(`/api/orgs/${encodeURIComponent(org)}/settings`, { method: "PUT", body: JSON.stringify(patch) }); toast("Settings saved"); }
       catch (e) { toast(e.message); }
     });
   }
@@ -817,7 +841,7 @@
   async function checkRuleCompilation() {
     if (!settingsRules.length) { ruleCompile = {}; return; }
     try {
-      const results = await api(`/api/orgs/${org}/policy/compile`, { method: "POST", body: JSON.stringify({ rules: settingsRules }) });
+      const results = await api(`/api/orgs/${encodeURIComponent(org)}/policy/compile`, { method: "POST", body: JSON.stringify({ rules: settingsRules }) });
       ruleCompile = {};
       results.forEach((r) => { ruleCompile[r.text] = r; });
       repaintSettings();
@@ -826,7 +850,7 @@
 
   let pfInc = [], pfExc = [], settingsRules = [], ruleCompile = {};
   function chipHtml(arr, kind, emptyMsg) {
-    return arr.length ? arr.map((v, i) => `<span class="chip"><code>${esc(v)}</code><span class="x" onclick="cavixChipDel('${kind}',${i})">×</span></span>`).join("") : `<span class="chips-empty">${emptyMsg}</span>`;
+    return arr.length ? arr.map((v, i) => `<span class="chip"><code>${esc(v)}</code><button type="button" class="x" aria-label="Remove ${esc(v)}" data-act="removeItem" data-kind="${kind}" data-i="${i}">×</button></span>`).join("") : `<span class="chips-empty">${emptyMsg}</span>`;
   }
   function repaintSettings() {
     if ($("pfIncList")) $("pfIncList").innerHTML = chipHtml(pfInc, "inc", "Reviewing everything.");
@@ -840,24 +864,36 @@
             : c.ok
               ? `<span class="badge badge-verified" title="Compiles to ${esc(c.ruleId)}">✓ compiles</span>`
               : `<span class="badge badge-critical" title="${esc(c.error || "")}">✕ won't run</span>`;
-          return `<div class="rule-row"><span class="mono-badge" style="width:24px;height:24px;font-size:11px">${i + 1}</span><span class="rule-txt">${esc(r)}</span>${status}<button class="btn btn-danger btn-sm" onclick="cavixChipDel('rule',${i})">Remove</button></div>`;
+          return `<div class="rule-row"><span class="mono-badge" style="width:24px;height:24px;font-size:11px">${i + 1}</span><span class="rule-txt">${esc(r)}</span>${status}<button class="btn btn-danger btn-sm" data-act="removeItem" data-kind="rule" data-i="${i}">Remove</button></div>`;
         }).join("")
       : `<div class="chips-empty" style="padding:6px 0">No rules yet, add one below.</div>`;
   }
-  window.cavixChipDel = function (kind, i) {
+  function removeItem(el) {
+    const { kind, i } = el.dataset;
     const a = kind === "inc" ? pfInc : kind === "exc" ? pfExc : settingsRules;
-    a.splice(i, 1);
+    a.splice(Number(i), 1);
     repaintSettings();
-  };
+  }
+  /** Show a page as it is, with nothing on it that will be refused. */
+  function readOnly(content, why) {
+    content.querySelectorAll("input, select, button:not([data-go])").forEach((el) => { el.disabled = true; });
+    content.insertAdjacentHTML("afterbegin", `<div class="panel"><div class="panel-body"><div class="sr-desc">${esc(why)}</div></div></div>`);
+  }
 
   // ---------- TEAM ----------
-  async function renderTeam() {
-    const team = await api(`/api/orgs/${org}/team`);
-    const canManage = me.role === "owner" || me.role === "admin";
+  async function renderTeam(content) {
+    const manage = canManage();
+    const [team, invite] = await Promise.all([
+      api(`/api/orgs/${encodeURIComponent(org)}/team`),
+      manage ? api(`/api/orgs/${encodeURIComponent(org)}/invite`) : { url: null },
+    ]);
     const roles = ["owner", "admin", "reviewer", "member"];
     const rows = team.map((u) => {
-      const roleCell = canManage && u.id !== me.id
-        ? `<select onchange="cavixSetRole('${u.id}',this.value)">${roles.map((r) => `<option value="${r}"${r === u.role ? " selected" : ""}>${r}</option>`).join("")}</select>`
+      // Owners are changed by owners only.
+      const mayEdit = manage && u.id !== me.id && (me.role === "owner" || u.role !== "owner");
+      const roleCell = mayEdit
+        ? `<div style="display:flex;gap:8px;align-items:center"><select data-act="setRole" data-id="${esc(u.id)}" aria-label="Role for ${esc(u.name)}">${roles.filter((r) => me.role === "owner" || r !== "owner").map((r) => `<option value="${r}"${r === u.role ? " selected" : ""}>${r}</option>`).join("")}</select>
+           <button class="btn btn-danger btn-sm" data-act="removeMember" data-id="${esc(u.id)}" data-name="${esc(u.name)}">Remove</button></div>`
         : `<span class="badge">${esc(u.role)}</span>`;
       return `<tr><td><div style="display:flex;align-items:center;gap:10px"><div class="avatar" style="width:28px;height:28px;font-size:12px">${esc((u.name || u.email)[0].toUpperCase())}</div><div><b>${esc(u.name)}</b>${u.id === me.id ? ' <span class="badge">you</span>' : ""}</div></div></td><td style="color:var(--text-dim)">${esc(u.email)}</td><td>${roleCell}</td><td style="color:var(--text-faint)">${new Date(u.createdAt).toLocaleDateString()}</td></tr>`;
     }).join("");
@@ -868,30 +904,61 @@
         <table class="table"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Joined</th></tr></thead><tbody>${rows}</tbody></table>
       </div>
       <div class="panel"><div class="panel-body">
-        <div class="settings-row"><div><div class="sr-label">Invite teammates</div><div class="sr-desc">Share your organization name <b>${esc(org)}</b>, teammates sign up and join automatically. Production connects this to SSO/SCIM.</div></div>
-        <button class="btn btn-soft btn-sm" onclick="navigator.clipboard&&navigator.clipboard.writeText('${esc(org)}');cavixToast('Org name copied')">Copy org name</button></div>
+        <div class="settings-row"><div><div class="sr-label">Invite teammates</div><div class="sr-desc">${
+          !manage
+            ? `Ask an owner or admin for an invite link to <b>${esc(org)}</b>.`
+            : invite.url
+              ? `Anybody with this link can join <b>${esc(org)}</b> as a reviewer until ${esc(new Date(invite.expiresAt).toLocaleDateString())}. A new link switches the old one off.`
+              : `Create a link that lets teammates join <b>${esc(org)}</b> as reviewers. Knowing the workspace's name is not enough to get in.`
+        }</div></div>
+        ${!manage ? "" : `<div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${invite.url ? `<button class="btn btn-primary btn-sm" data-act="copy" data-text="${esc(invite.url)}">Copy invite link</button>` : ""}
+          <button class="btn ${invite.url ? "btn-soft" : "btn-primary"} btn-sm" data-act="newInvite">${invite.url ? "New link" : "Create invite link"}</button>
+          ${invite.url ? `<button class="btn btn-danger btn-sm" data-act="endInvite">Switch off</button>` : ""}
+        </div>`}</div>
+        ${invite.url ? `<div class="key-box" style="margin-top:12px"><code style="overflow-wrap:anywhere">${esc(invite.url)}</code></div>` : ""}
       </div></div>`;
   }
-  window.cavixSetRole = async function (id, role) {
-    try { await api(`/api/orgs/${org}/team/${id}/role`, { method: "POST", body: JSON.stringify({ role }) }); toast("Role updated"); }
-    catch (e) { toast(e.message); go("team"); }
+  const teamCall = async (path, opts, done) => {
+    try { await api(`/api/orgs/${encodeURIComponent(org)}/${path}`, opts); toast(done); }
+    catch (e) { toast(e.message); }
+    go("team");
   };
-  window.cavixToast = toast;
+
+  /** What each data-act does. One table, so a button with no handler is easy to see. */
+  const ACTIONS = {
+    decide,
+    toggleRepo,
+    removeItem,
+    setRole: (el) => teamCall(`team/${encodeURIComponent(el.dataset.id)}/role`, { method: "POST", body: JSON.stringify({ role: el.value }) }, "Role updated"),
+    removeMember: (el) => {
+      if (!confirm(`Remove ${el.dataset.name} from ${org}? They lose access straight away.`)) return;
+      teamCall(`team/${encodeURIComponent(el.dataset.id)}`, { method: "DELETE" }, `${el.dataset.name} removed`);
+    },
+    newInvite: () => teamCall("invite", { method: "POST", body: "{}" }, "New invite link ready"),
+    endInvite: () => teamCall("invite", { method: "DELETE" }, "Invite link switched off"),
+    copy: async (el) => {
+      try { await navigator.clipboard.writeText(el.dataset.text); toast("Copied"); }
+      catch { toast("Could not copy. Select the link and copy it by hand."); }
+    },
+    upgrade: () => toast("Online checkout is not open yet. Contact us to change your plan."),
+  };
 
   // ---------- BILLING ----------
-  async function renderBilling() {
+  async function renderBilling(content) {
     const orgs = await api(`/api/orgs`);
     const current = orgs.find((o) => o.name === org) || { tier: "free" };
     const tier = current.tier;
     const P = window.CAVIX_PRICING;
+    const trialDays = current.trialEndsAt ? Math.ceil((Date.parse(current.trialEndsAt) - Date.now()) / 86400000) : 0;
     const price = (t) => t.custom ? "Custom" : (t.byok === 0 ? "$0" : (t.byok === t.managed ? `$${t.byok}/seat/mo` : `$${t.byok}-${t.managed}/seat/mo`));
     content.innerHTML = `
       <div class="panel"><div class="panel-head"><h2>Current plan</h2></div>
-        <div class="panel-body"><div class="settings-row"><div><div class="sr-label">${tier === "free" ? "Free / OSS" : tier === "paid" ? "Team / Pro" : "Enterprise"}</div><div class="sr-desc">Billing is illustrative in this trial build, connect Stripe for production charging.</div></div><span class="badge badge-verified">active</span></div></div>
+        <div class="panel-body"><div class="settings-row"><div><div class="sr-label">${tier === "free" ? "Free and open source" : "Team / Pro"}</div><div class="sr-desc">${trialDays > 0 ? "Your trial includes everything in the paid plans, private repositories too. When it ends you move to the free plan; nothing is charged." : "Nothing is charged from this page. Online checkout is not open yet."}</div></div>${current.suspended ? `<span class="badge badge-critical">suspended</span>` : trialDays > 0 ? `<span class="badge badge-verified">trial, ${trialDays} day${trialDays === 1 ? "" : "s"} left</span>` : `<span class="badge badge-verified">active</span>`}</div></div>
       </div>
       <div class="pricing">
         ${P.tiers.map((t) => `<div class="plan${t.featured ? " featured" : ""}"><h3>${esc(t.name)}</h3><div class="price">${price(t)}</div><div class="srcnote">${esc(t.source)}</div><ul>${t.features.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>
-          ${(t.tierMatch === tier) ? `<button class="btn btn-soft btn-block" disabled>Current plan</button>` : `<button class="btn ${t.featured ? "btn-primary" : "btn-soft"} btn-block" onclick="cavixToast('Connect Stripe to enable upgrades')">${t.id === "enterprise" ? "Contact sales" : "Choose plan"}</button>`}
+          ${(t.tierMatch === tier) ? `<button class="btn btn-soft btn-block" disabled>Current plan</button>` : `<button class="btn ${t.featured ? "btn-primary" : "btn-soft"} btn-block" data-act="upgrade">${t.id === "enterprise" ? "Contact sales" : "Choose plan"}</button>`}
         </div>`).join("")}
       </div>
       <div class="overage" style="margin-top:22px">Verification overage billed at <code>${esc(P.overage)}</code> beyond your included pool. ${esc(P.seatNote)}.</div>`;
@@ -901,10 +968,10 @@
   /** The window the Reports page is showing. Persists while the tab is open. */
   let reportDays = 30;
 
-  async function renderReports() {
+  async function renderReports(content) {
     const [s, a] = await Promise.all([
-      api(`/api/orgs/${org}/stats`),
-      api(`/api/orgs/${org}/analytics?days=${reportDays}`),
+      api(`/api/orgs/${encodeURIComponent(org)}/stats`),
+      api(`/api/orgs/${encodeURIComponent(org)}/analytics?days=${reportDays}`),
     ]);
     const decided = s.accepted + s.rejected;
     const money = (n) => (n >= 1 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`);
@@ -986,13 +1053,13 @@
     content.querySelectorAll("[data-days]").forEach((b) =>
       b.addEventListener("click", () => {
         reportDays = Number(b.dataset.days);
-        renderReports();
+        renderReports(content);
       }),
     );
   }
 
   // ---------- LEARNINGS ----------
-  async function renderLearnings() {
+  async function renderLearnings(content) {
     // Two calls, deliberately: the decisions are the raw history, the
     // calibration is what Cavix DID about it. The second is the same object the
     // orchestrator is handed on every review, so this page cannot describe a
@@ -1100,7 +1167,7 @@
               const sv = sevMark(d.severity);
               return `<tr>
                 <td><b style="color:${sv.color}">${sv.mark}</b> ${esc(d.title)}${d.verified ? ` <span class="mark-ok" title="proven by execution">●</span>` : ""}<div class="t-faint">${esc(d.severity)} · ${esc(d.category)}</div></td>
-                <td class="mono" style="color:var(--text-faint);font-size:12px">${esc(d.repo)}<div>${esc(d.path)}:${d.line}</div></td>
+                <td class="mono" style="color:var(--text-faint);font-size:12px">${esc(d.repo)}<div>${esc(d.path)}:${Number(d.line)}</div></td>
                 <td><span class="badge">${esc(d.source)}</span></td>
                 <td><span class="decided ${esc(d.state)}">${esc(d.state)}</span></td>
                 <td style="color:var(--text-dim)">${esc(d.user)}</td>
@@ -1112,7 +1179,7 @@
   }
 
   // ---------- INTEGRATIONS ----------
-  async function renderIntegrations() {
+  async function renderIntegrations(content) {
     // If status itself fails, say "not connected" rather than claiming a demo
     // connection that does not exist.
     const gh = await api(`/api/github/status`).catch(() => ({ connected: false, demo: false }));
@@ -1205,7 +1272,7 @@
               : gh.connected
                 ? "Connected, reviews & checks active"
                 : "Sign in to connect your orgs and repos",
-            gh.demo ? `<span class="badge">demo data</span>` : gh.connected ? connected : soon,
+            gh.demo ? `<span class="badge">demo data</span>` : gh.connected ? connected : `<span class="badge">not connected</span>`,
             gh.connected && !gh.demo ? "" : `<a class="btn btn-soft btn-sm" href="/api/auth/github/start">Connect</a>`,
           )}
           ${TOKEN_HOSTS.map((h, i) => {
@@ -1267,7 +1334,7 @@
             body: JSON.stringify({ token: token.trim() }),
           });
           toast(`${host.name} connected`);
-          renderIntegrations();
+          renderIntegrations(content);
         } catch (e) {
           toast(e.message);
         }
@@ -1282,7 +1349,7 @@
   // controls to act on any of it without leaving the row.
   let adminSort = "activity";
 
-  async function renderAdmin() {
+  async function renderAdmin(content) {
     const [stats, orgs] = await Promise.all([api(`/api/admin/stats`), api(`/api/admin/orgs`)]);
     adminOrgs = orgs;
 
@@ -1304,7 +1371,7 @@
     const attention = [];
     if (stats.orgs.trialExpiring7d) attention.push(`<b>${stats.orgs.trialExpiring7d}</b> trial${stats.orgs.trialExpiring7d === 1 ? "" : "s"} end within 7 days`);
     const noKey = orgs.filter((o) => !o.apiKeySet && o.repos > 0);
-    if (noKey.length) attention.push(`<b>${noKey.length}</b> org${noKey.length === 1 ? " has" : "s have"} repos connected but no AI key — every review fails until they add one`);
+    if (noKey.length) attention.push(`<b>${noKey.length}</b> org${noKey.length === 1 ? " has" : "s have"} repos connected but no AI key, so every review fails until they add one`);
     const atLimit = orgs.filter((o) => o.usagePct >= 90 && o.effectiveReviewsPerDay < 1000000);
     if (atLimit.length) attention.push(`<b>${atLimit.length}</b> org${atLimit.length === 1 ? " is" : "s are"} at 90%+ of the daily review limit`);
     if (stats.orgs.suspended) attention.push(`<b>${stats.orgs.suspended}</b> suspended`);

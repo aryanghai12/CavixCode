@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cavix/edge/internal/queue"
 )
@@ -219,5 +221,88 @@ func TestHandlerRejectsUnsignedInstallationEvent(t *testing.T) {
 	}
 	if len(sink.got) != 0 {
 		t.Fatal("an unsigned delivery must never reach the sink")
+	}
+}
+
+// GitHub sends installation timestamps as Unix numbers on some events. Declaring
+// them strings rejected the whole delivery.
+func TestNormalizeInstallationReadsNumericTimestamps(t *testing.T) {
+	body := []byte(`{"action":"created","installation":{"id":1,"account":{"login":"a"},"updated_at":1786615200,"suspended_at":null}}`)
+	c, err := NormalizeInstallation(body, "d", "installation")
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if c.UpdatedAt != "2026-08-13T10:00:00Z" || c.Suspended {
+		t.Fatalf("updated_at = %q, suspended = %v", c.UpdatedAt, c.Suspended)
+	}
+}
+
+// Compared as text downstream, so an offset has to be folded into UTC.
+func TestNormalizeInstallationTimestampsAreUTC(t *testing.T) {
+	body := []byte(`{"action":"created","installation":{"id":1,"account":{"login":"a"},"updated_at":"2026-08-13T12:00:00.000+02:00"}}`)
+	c, _ := NormalizeInstallation(body, "d", "installation")
+	if c.UpdatedAt != "2026-08-13T10:00:00Z" {
+		t.Fatalf("updated_at = %q", c.UpdatedAt)
+	}
+}
+
+// The real shape of a rename: the account is at the top level.
+func TestNormalizeInstallationTargetRename(t *testing.T) {
+	body := []byte(`{"action":"renamed","account":{"id":5,"login":"new-name","type":"Organization"},
+	  "installation":{"id":1,"node_id":"x"},"changes":{"login":{"from":"old-name"}},"target_type":"Organization"}`)
+	c, err := NormalizeInstallation(body, "d", "installation_target")
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if c.AccountLogin != "new-name" || c.PreviousLogin != "old-name" || c.AccountID != 5 {
+		t.Fatalf("rename not carried: %+v", c)
+	}
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if ok() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// The change that wakes a sleeping control-plane has to survive waking it.
+func TestControlPlaneSinkRetriesAnOutage(t *testing.T) {
+	var calls, ok int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) < 3 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if r.Header.Get("authorization") == "Bearer tok" && r.URL.Path == "/api/internal/github/installation" {
+			atomic.StoreInt32(&ok, 1)
+		}
+	}))
+	defer srv.Close()
+	s := newControlPlaneSink(srv.URL+"/", "tok", time.Second, nil, []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond})
+	if err := s.Apply(context.Background(), InstallationChange{InstallationID: 1}); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	waitFor(t, "delivery", func() bool { return atomic.LoadInt32(&ok) == 1 })
+}
+
+func TestControlPlaneSinkDoesNotRepeatARefusal(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	s := newControlPlaneSink(srv.URL, "tok", time.Second, nil, []time.Duration{time.Millisecond, time.Millisecond})
+	_ = s.Apply(context.Background(), InstallationChange{InstallationID: 1})
+	_ = s.Apply(context.Background(), InstallationChange{InstallationID: 2})
+	waitFor(t, "both changes", func() bool { return atomic.LoadInt32(&calls) >= 2 })
+	time.Sleep(20 * time.Millisecond)
+	if n := atomic.LoadInt32(&calls); n != 2 {
+		t.Fatalf("calls = %d, want one per change", n)
 	}
 }

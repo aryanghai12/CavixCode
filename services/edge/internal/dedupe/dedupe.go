@@ -17,6 +17,11 @@ type Store interface {
 	// SeenBefore atomically checks whether key was seen and records it if not.
 	// It returns true if the key was ALREADY present (i.e. this is a duplicate).
 	SeenBefore(key string) bool
+	// Forget releases a key recorded by SeenBefore whose work was never handed
+	// over. Without it a failed enqueue leaves the key behind, and the retry that
+	// was supposed to save the job is dropped as a duplicate of a job that does
+	// not exist.
+	Forget(key string)
 }
 
 // MemoryStore is an in-process Store with TTL eviction. Safe for concurrent use.
@@ -44,6 +49,13 @@ func (m *MemoryStore) SeenBefore(key string) bool {
 	}
 	m.at[key] = now.Add(m.ttl)
 	return false
+}
+
+// Forget drops one key, so the next delivery of the same work is accepted.
+func (m *MemoryStore) Forget(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.at, key)
 }
 
 // evictLocked drops expired keys so the map cannot grow unbounded. Cheap for the

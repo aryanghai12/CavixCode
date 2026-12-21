@@ -57,6 +57,7 @@ type bitbucketPullRequestEvent struct {
 		ID     int    `json:"id"`
 		Title  string `json:"title"`
 		State  string `json:"state"`
+		Draft  bool   `json:"draft"`
 		Author struct {
 			Nickname string `json:"nickname"`
 		} `json:"author"`
@@ -123,15 +124,25 @@ func NormalizeBitbucketPullRequest(body []byte, deliveryID, event string) (canon
 		EnqueuedAt:     time.Now().UTC().Format(time.RFC3339),
 		Trigger:        canonical.TriggerPullRequest,
 	}
-	job.IdempotencyKey = bitbucketKey(job)
+	job.IdempotencyKey = headKey(job, changeEvent, ev.PullRequest.Draft)
 	return job, nil
 }
 
-// bitbucketKey fingerprints the logical unit of work. Unlike the GitHub key it
-// folds in the repository FULL NAME rather than a numeric id, because Bitbucket
-// repository ids are UUIDs and RepoID is 0 here.
-func bitbucketKey(j canonical.ReviewJob) string {
+// changeEvent is the shared event class for "opened" and "updated".
+const changeEvent = "change"
+
+// headKey fingerprints one state of one pull request, for the hosts whose
+// "updated" event fires for a push, a title edit and a draft being lifted alike.
+//
+// The event NAME is deliberately not in it. "created" followed by an edited title
+// is two events about one commit, and keying on the name made that two reviews.
+// The draft flag deliberately IS: a draft that becomes ready has not moved its
+// head commit, and it is exactly the moment somebody wants the review.
+//
+// The repository's full name stands in for a numeric id, because Bitbucket and
+// Azure use UUIDs and RepoID is 0 for both.
+func headKey(j canonical.ReviewJob, class string, draft bool) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%d|%s|%s", j.Repo, j.PRNumber, j.Action, j.HeadSHA)
+	fmt.Fprintf(h, "%s|%s|%d|%s|%s|%t", j.Platform, j.Repo, j.PRNumber, class, j.HeadSHA, draft)
 	return fmt.Sprintf("%x", h.Sum(nil))
 }

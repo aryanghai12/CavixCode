@@ -231,31 +231,29 @@ export function startAutosave(
 ): Autosave {
   const intervalMs = opts.intervalMs ?? 3000;
   let last = "";
-  let saving = false;
-  const tick = async () => {
-    if (saving) return;
+  let saving: Promise<void> | null = null;
+  const save = async () => {
     const json = JSON.stringify(store.snapshot());
     if (json === last) return;
-    saving = true;
     try {
       await p.save(JSON.parse(json) as StoreSnapshot);
       last = json;
     } catch (e) {
       opts.onError?.(e as Error);
-    } finally {
-      saving = false;
     }
+  };
+  const tick = () => {
+    saving ??= save().finally(() => (saving = null));
   };
   const timer = setInterval(tick, intervalMs);
   if (typeof (timer as { unref?: () => void }).unref === "function") (timer as { unref: () => void }).unref();
   return {
     stop: async () => {
       clearInterval(timer);
-      try {
-        await p.save(store.snapshot());
-      } catch (e) {
-        opts.onError?.(e as Error);
-      }
+      // A save already on its way holds an OLDER snapshot. Let it land first, or
+      // it can arrive after the final one and undo it.
+      await saving;
+      await save();
       await p.close();
     },
   };

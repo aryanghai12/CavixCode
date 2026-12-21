@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,4 +134,117 @@ func readFull(r *bufio.Reader, buf []byte) (int, error) {
 		}
 	}
 	return total, nil
+}
+
+// scriptedRedis answers one behaviour per accepted connection.
+func scriptedRedis(t *testing.T, conns ...func(net.Conn, *bufio.Reader)) (string, *int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var accepted int32
+	go func() {
+		for _, serve := range conns {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			atomic.AddInt32(&accepted, 1)
+			go serve(conn, bufio.NewReader(conn))
+		}
+	}()
+	return ln.Addr().String(), &accepted
+}
+
+func readCommand(r *bufio.Reader) bool {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return false
+	}
+	for i := 0; i < atoi(strings.TrimSpace(line[1:])); i++ {
+		hdr, err := r.ReadString('\n')
+		if err != nil {
+			return false
+		}
+		if _, err := readFull(r, make([]byte, atoi(strings.TrimSpace(hdr[1:]))+2)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func answerWith(reply string) func(net.Conn, *bufio.Reader) {
+	return func(c net.Conn, r *bufio.Reader) {
+		for readCommand(r) {
+			_, _ = c.Write([]byte(reply))
+		}
+	}
+}
+
+// Managed Redis closes idle connections. That used to end the edge's career:
+// every later webhook failed on the same dead socket until somebody restarted it.
+func TestRedisStreamProducer_ReconnectsAfterTheConnectionDrops(t *testing.T) {
+	addr, accepted := scriptedRedis(t,
+		func(c net.Conn, _ *bufio.Reader) { _ = c.Close() },
+		answerWith("$3\r\n1-0\r\n"),
+	)
+	p, err := NewRedisStreamProducer(addr, "s", 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer p.Close()
+	time.Sleep(20 * time.Millisecond) // let the close arrive
+	id, err := p.Enqueue(context.Background(), canonical.ReviewJob{Repo: "a/b"})
+	if err != nil || id != "1-0" {
+		t.Fatalf("id = %q, err = %v; the job must survive a dropped connection", id, err)
+	}
+	if atomic.LoadInt32(accepted) != 2 {
+		t.Fatalf("expected a second connection, got %d", atomic.LoadInt32(accepted))
+	}
+}
+
+// After a timeout the late reply is still coming. Reusing the connection hands
+// that reply to the NEXT job.
+func TestRedisStreamProducer_DoesNotReuseAConnectionThatTimedOut(t *testing.T) {
+	addr, accepted := scriptedRedis(t,
+		func(_ net.Conn, r *bufio.Reader) { readCommand(r) }, // never answers
+		answerWith("$3\r\n2-0\r\n"),
+	)
+	p, err := NewRedisStreamProducer(addr, "s", 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer p.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := p.Enqueue(ctx, canonical.ReviewJob{}); err == nil {
+		t.Fatal("a silent Redis must be an error, not a success")
+	}
+	id, err := p.Enqueue(context.Background(), canonical.ReviewJob{})
+	if err != nil || id != "2-0" {
+		t.Fatalf("id = %q, err = %v", id, err)
+	}
+	if atomic.LoadInt32(accepted) != 2 {
+		t.Fatalf("expected a fresh connection, got %d", atomic.LoadInt32(accepted))
+	}
+}
+
+// A refusal is an answer: retrying it, or reconnecting over it, changes nothing.
+func TestRedisStreamProducer_KeepsTheConnectionOnAServerError(t *testing.T) {
+	addr, accepted := scriptedRedis(t, answerWith("-OOM command not allowed\r\n"))
+	p, err := NewRedisStreamProducer(addr, "s", 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer p.Close()
+	for i := 0; i < 2; i++ {
+		if _, err := p.Enqueue(context.Background(), canonical.ReviewJob{}); err == nil || !strings.Contains(err.Error(), "OOM") {
+			t.Fatalf("err = %v, want Redis's own message", err)
+		}
+	}
+	if atomic.LoadInt32(accepted) != 1 {
+		t.Fatalf("connections = %d, want 1", atomic.LoadInt32(accepted))
+	}
 }

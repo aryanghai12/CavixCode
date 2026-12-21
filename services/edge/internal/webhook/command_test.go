@@ -255,3 +255,41 @@ func TestWireContract(t *testing.T) {
 		}
 	}
 }
+
+// Text that merely contains the handle is not an instruction to the bot.
+func TestParseCommandIgnoresTextThatIsNotAMention(t *testing.T) {
+	for _, body := range []string{
+		"mail ops@cavix.dev about it",
+		"cc @cavix-labs",
+		"cc @cavix/reviewers please look",
+		"> @cavixcode review\nI already did that yesterday",
+		"```\n@cavixcode review\n```",
+	} {
+		if got, ok := ParseCommand(body, "cavixcode,cavix"); ok {
+			t.Fatalf("ParseCommand(%q) = %+v, want no command", body, got)
+		}
+	}
+}
+
+func TestParseCommandAcceptsPunctuationAfterTheHandle(t *testing.T) {
+	for _, body := range []string{"@cavixcode: review", "@cavixcode, review", "(@cavixcode review", "> earlier\n\n@cavixcode review"} {
+		if got, ok := ParseCommand(body, "cavixcode,cavix"); !ok || got.Name != "review" {
+			t.Fatalf("ParseCommand(%q) = %+v %v, want review", body, got, ok)
+		}
+	}
+}
+
+// A deployment posting with a personal token has no "Bot" author to filter on.
+func TestCommentsPostedByCavixAreIgnoredWhoeverTheAuthorIs(t *testing.T) {
+	own := issueComment("OWNER", "<!-- cavix:status --> say @cavix review to run again")
+	if _, err := NormalizeIssueComment([]byte(own), "d", "cavix"); err != ErrNotTrigger {
+		t.Fatalf("err = %v, want ErrNotTrigger", err)
+	}
+	note := `{"object_kind":"note","user":{"username":"project_1_bot"},
+	  "project":{"id":1,"path_with_namespace":"acme/web"},
+	  "object_attributes":{"id":9,"note":"<!-- cavix:status --> say @cavix review to run again","noteable_type":"MergeRequest"},
+	  "merge_request":{"iid":3}}`
+	if _, err := NormalizeGitLabNote([]byte(note), "d", "cavix"); err != ErrNotTrigger {
+		t.Fatalf("gitlab: err = %v, want ErrNotTrigger", err)
+	}
+}

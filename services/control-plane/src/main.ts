@@ -162,10 +162,16 @@ function reportConfig(dbUrl: string | undefined): void {
 
   const usingDefaultKey = !process.env.CAVIX_SECRET_KEY;
   const usingDefaultSession = !process.env.CAVIX_SESSION_SECRET;
+  if (usingDefaultSession && !demoEnabled()) {
+    log("error", "CAVIX_SESSION_SECRET is not set; using a random one until the next restart", {
+      effect: "everybody is signed out each time this service restarts or redeploys",
+      fix: "generate one with `openssl rand -hex 32` and set it",
+    });
+  }
   if ((usingDefaultKey || usingDefaultSession) && dbUrl) {
     log("error", "running against a real database with development secrets", {
       CAVIX_SECRET_KEY: usingDefaultKey ? "MISSING (using the public dev fallback)" : "set",
-      CAVIX_SESSION_SECRET: usingDefaultSession ? "MISSING (using the public dev fallback)" : "set",
+      CAVIX_SESSION_SECRET: usingDefaultSession ? "MISSING" : "set",
       effect:
         "stored API keys and OAuth tokens are encrypted with a key that is published in this repository, " +
         "and they will silently stop decrypting the moment a real CAVIX_SECRET_KEY is set",
@@ -268,9 +274,14 @@ async function main(): Promise<void> {
 
   const shutdown = async () => {
     log("info", "shutting down");
+    // Stop accepting first and save second, so nothing is accepted after the
+    // snapshot that was meant to include it. The timer is there from the start:
+    // a database that will not answer must not hold the process past its grace.
+    setTimeout(() => process.exit(0), 10_000).unref();
+    server.close();
+    server.closeIdleConnections();
     if (autosave) await autosave.stop(); // final save + close DB
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 3000).unref();
+    process.exit(0);
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
