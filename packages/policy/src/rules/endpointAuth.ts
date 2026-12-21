@@ -7,11 +7,14 @@ import type { PolicyContext, PolicyRule, PolicyViolation } from "../types.ts";
 // named handlers defined in another file we resolve the body via the code graph.
 
 const AUTH =
-  /auth|authoriz|authenticat|require[_-]?user|require[_-]?login|login_required|jwt_required|check[_-]?auth|validate[_-]?token|verify[_-]?(?:token|jwt)|current[_-]?user|ensure[_-]?logged|is[_-]?logged|permission|access[_-]?control/i;
+  // `auth` but not `author`: a handler that only reads `post.author` was being
+  // passed as authenticated.
+  /auth(?!or(?!i[sz]))|require[_-]?user|require[_-]?login|login_required|jwt_required|check[_-]?auth|validate[_-]?token|verify[_-]?(?:token|jwt)|current[_-]?user|ensure[_-]?logged|is[_-]?logged|permission|access[_-]?control/i;
 
 const EXPRESS_ROUTE =
   /\b(?:app|router|r|api|server)\.(get|post|put|patch|delete|all)\s*\(\s*(["'`])[^"'`]+\2\s*,\s*([\s\S]*)$/;
-const FLASK_ROUTE = /@\s*(?:\w+)\.route\s*\(/;
+// Flask's `.route(` and the verb decorators FastAPI and Flask 2 share.
+const FLASK_ROUTE = /@\s*[\w.]+\.(?:route|get|post|put|patch|delete)\s*\(\s*[rf]?["']/;
 
 export const endpointNeedsAuth: PolicyRule = {
   id: "endpoint-needs-auth",
@@ -38,6 +41,10 @@ function evalExpress(path: string, lines: string[], ctx: PolicyContext): PolicyV
     const m = EXPRESS_ROUTE.exec(lines[i]);
     if (!m) continue;
     const rest = m[3].trim();
+    // Middleware on the route itself: `app.get("/x", limiter, requireAuth, h)`.
+    // Judging only the first argument reported a protected route as open, and
+    // this gate's findings cannot be waved through.
+    if (AUTH.test(rest.split("=>")[0].split("{")[0])) continue;
     let body: string | null = null;
     if (rest.startsWith("(") || rest.startsWith("async") || rest.startsWith("function")) {
       body = extractBraceBody(lines, i); // inline handler
@@ -58,10 +65,15 @@ function evalFlask(path: string, lines: string[]): PolicyViolation[] {
     if (!FLASK_ROUTE.test(lines[i])) continue;
     // The handler def is the next `def` after the (possibly stacked) decorators.
     let j = i + 1;
-    while (j < lines.length && !/^\s*def\s/.test(lines[j])) j++;
+    while (j < lines.length && !/^\s*(?:async\s+)?def\s/.test(lines[j])) j++;
     if (j >= lines.length) continue;
-    const body = extractIndentBody(lines, j);
-    if (!AUTH.test(lines[j] + "\n" + body)) {
+    const sigEnd = signatureEnd(lines, j);
+    const body = extractIndentBody(lines, j, sigEnd);
+    // The decorators between the route and the function are where Flask puts
+    // `@login_required`, and the signature is where FastAPI puts `Depends(...)`.
+    // The route's own path is left out: "/authors" protects nothing.
+    const routeArgs = lines[i].replace(/["'][^"']*["']/, "");
+    if (!AUTH.test([routeArgs, ...lines.slice(i + 1, sigEnd + 1), body].join("\n"))) {
       out.push({ path, line: j + 1, message: routeMessage(lines[i]) });
     }
   }
@@ -74,11 +86,13 @@ function resolveNamedHandlerBody(name: string, ctx: PolicyContext): string | nul
   if (!ctx.index) return null;
   const syms = ctx.index.findByName(name);
   if (syms.length === 0) return null;
-  const sym = syms[0];
-  const file = ctx.files.find((f) => f.path === sym.path);
-  if (!file) return null;
-  const lines = file.content.split("\n");
-  return extractBraceBody(lines, sym.line - 1);
+  // Every function of that name. With several there is no telling which one this
+  // is, and a violation has to be certain, so one that checks is enough to pass.
+  const bodies = syms.flatMap((sym) => {
+    const file = ctx.files.find((f) => f.path === sym.path);
+    return file ? [extractBraceBody(file.content.split("\n"), sym.line - 1)] : [];
+  });
+  return bodies.length > 0 ? bodies.join("\n") : null;
 }
 
 function routeMessage(routeLine: string): string {
@@ -106,11 +120,24 @@ function extractBraceBody(lines: string[], from: number): string {
   return collected.join("\n");
 }
 
+/** Last line of a `def` signature, which formatters break over several. */
+function signatureEnd(lines: string[], defLine: number): number {
+  let depth = 0;
+  for (let i = defLine; i < lines.length; i++) {
+    for (const ch of lines[i]) {
+      if (ch === "(" || ch === "[") depth++;
+      else if (ch === ")" || ch === "]") depth--;
+    }
+    if (depth <= 0) return i;
+  }
+  return defLine;
+}
+
 // Extract a Python def body by indentation (lines more indented than the def).
-function extractIndentBody(lines: string[], defLine: number): string {
+function extractIndentBody(lines: string[], defLine: number, sigEnd = defLine): string {
   const defIndent = indentOf(lines[defLine]);
   const out: string[] = [];
-  for (let i = defLine + 1; i < lines.length; i++) {
+  for (let i = sigEnd + 1; i < lines.length; i++) {
     if (lines[i].trim() === "") {
       out.push(lines[i]);
       continue;

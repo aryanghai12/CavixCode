@@ -47,14 +47,14 @@ export const NO_SIGNALS: DiffSignals = {
  * negative routes an auth change to the cheapest model on the shelf.
  */
 const SENSITIVE_PATH =
-  /(^|\/)(auth|authz|authn|login|session|token|secret|crypto|password|payment|billing|charge|refund|admin|permission|role|acl|migration|schema)s?[./]/i;
+  /(^|\/)(auth|authz|authn|login|session|token|secret|crypto|password|payment|billing|charge|refund|admin|permission|role|acl|migration|schema)s?[./_-]/i;
 
 /** Enough to say "this code coordinates", which is where the subtle bugs live. */
-const CONCURRENCY = /\b(async|await|Promise\.(all|race|allSettled)|goroutine|go func|mutex|Lock\(|RLock\(|atomic|channel|setTimeout|setInterval|worker|thread|transaction|BEGIN;|SELECT \.\.\. FOR UPDATE)\b/i;
+const CONCURRENCY = /\b(?:(?:async|await|Promise\.(?:all|race|allSettled|any)|goroutine|go func|mutex|atomic|channel|setTimeout|setInterval|worker|thread|transaction|FOR UPDATE)\b|R?Lock\(|BEGIN;)/i;
 
 /** A changed line that alters something other files can call. */
 const EXPORTED_SIGNATURE =
-  /^\s*(export\s+(async\s+)?(function|class|const|interface|type|enum)|public\s+\w+\s*\(|func\s+[A-Z]|def\s+\w+\s*\(|pub\s+fn)/;
+  /^\s*(export\s+(default\s+)?(abstract\s+)?(async\s+)?(function|class|const|interface|type|enum)|public\s+[\w<>[\],.\s]*\w\s*\(|func\s+(\([^)]*\)\s*)?[A-Z]|(async\s+)?def\s+\w+\s*\(|pub\s+(async\s+)?fn)/;
 
 export interface SignalInput {
   diff: string;
@@ -127,8 +127,8 @@ function normalisePath(path: string): string {
 function globToRegExp(glob: string): RegExp {
   // Placeholders that cannot occur in a path, so the three passes below cannot
   // trip over each other's output.
-  const DIRS = "";
-  const ANY = "";
+  const DIRS = "\u0001";
+  const ANY = "\u0002";
   const escaped = normalisePath(glob).replace(/[.+^${}()|[\]\\]/g, "\\$&");
   const body = escaped
     .replace(/\*\*\//g, DIRS)

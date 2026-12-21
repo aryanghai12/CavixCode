@@ -4,8 +4,10 @@ import type { Finding, Severity } from "@cavix/core";
 // Registry of external linters/SAST tools Cavix knows how to drive. The runner
 // selects the ones applicable to the languages present and runs whichever are
 // installed (air-gapped/minimal installs simply run fewer). Output is normalized
-// from SARIF or semgrep-JSON — two formats that cover the large majority of
-// modern tools — into the common Finding schema (source="linter").
+// from SARIF or semgrep-JSON (two formats that cover the large majority of
+// modern tools) into the common Finding schema (source="linter"). A tool whose
+// installed version cannot produce the format it is asked for is reported as
+// skipped, never as a clean run.
 
 export type ToolFormat = "sarif" | "semgrep";
 
@@ -64,7 +66,33 @@ export function isAvailable(bin: string): Promise<boolean> {
 const SARIF_LEVEL: Record<string, Severity> = { error: "high", warning: "medium", note: "low", none: "info" };
 const SEMGREP_SEV: Record<string, Severity> = { ERROR: "high", WARNING: "medium", INFO: "low" };
 
-export function parseSarif(json: string, toolId: string): Finding[] {
+/**
+ * A tool's path as the diff spells it: relative to the workspace root.
+ *
+ * Tools handed an absolute directory answer with absolute paths, and many SARIF
+ * writers answer with `file://` URIs. Neither can ever equal a path in a diff,
+ * so every finding from such a tool was dropped as "outside the change".
+ */
+export function relativeTo(dir: string | undefined, path: string): string {
+  let p = path;
+  if (/^file:\/\//i.test(p)) {
+    p = p.replace(/^file:\/\/(?:localhost)?/i, "");
+    if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+  }
+  try {
+    p = decodeURIComponent(p);
+  } catch {
+    /* a literal % in a file name */
+  }
+  p = normalizePath(p);
+  if (dir) {
+    const root = normalizePath(dir).replace(/\/+$/, "");
+    if (p.toLowerCase().startsWith(`${root.toLowerCase()}/`)) p = p.slice(root.length + 1);
+  }
+  return p;
+}
+
+export function parseSarif(json: string, toolId: string, dir?: string): Finding[] {
   const data = JSON.parse(json) as { runs?: Array<{ results?: SarifResult[] }> };
   const out: Finding[] = [];
   for (const run of data.runs ?? []) {
@@ -74,7 +102,7 @@ export function parseSarif(json: string, toolId: string): Finding[] {
       const line = loc?.region?.startLine ?? 1;
       if (!path) continue;
       out.push({
-        path: normalizePath(path),
+        path: relativeTo(dir, path),
         line,
         severity: SARIF_LEVEL[r.level ?? "warning"] ?? "medium",
         category: "lint",
@@ -89,12 +117,12 @@ export function parseSarif(json: string, toolId: string): Finding[] {
   return out;
 }
 
-export function parseSemgrep(json: string): Finding[] {
+export function parseSemgrep(json: string, dir?: string): Finding[] {
   const data = JSON.parse(json) as { results?: SemgrepResult[] };
   const out: Finding[] = [];
   for (const r of data.results ?? []) {
     out.push({
-      path: normalizePath(r.path),
+      path: relativeTo(dir, r.path),
       line: r.start?.line ?? 1,
       severity: SEMGREP_SEV[r.extra?.severity ?? "WARNING"] ?? "medium",
       category: "security",
@@ -109,7 +137,7 @@ export function parseSemgrep(json: string): Finding[] {
 }
 
 function normalizePath(p: string): string {
-  return p.replace(/^\.\//, "").replace(/\\/g, "/");
+  return p.replace(/\\/g, "/").replace(/^\.\//, "");
 }
 
 interface SarifResult {

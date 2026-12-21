@@ -105,15 +105,9 @@ export function traceSequence(index: CodeIndex, diff: string, options: TraceOpti
   const walked = new Set<string>();
   let truncated = false;
 
-  /** Claim a lifeline for a file, or refuse when the diagram is already full. */
-  const admit = (path: string): boolean => {
-    if (participants.includes(path)) return true;
-    if (participants.length >= o.maxParticipants) {
-      truncated = true;
-      return false;
-    }
-    participants.push(path);
-    return true;
+  /** Give a file its lifeline. The caller has already checked there is room. */
+  const admit = (path: string): void => {
+    if (!participants.includes(path)) participants.push(path);
   };
 
   // Depth-first in call-site order, which is the order the code runs in closely
@@ -145,9 +139,15 @@ export function traceSequence(index: CodeIndex, diff: string, options: TraceOpti
         continue;
       }
       // Both ends need a lifeline. Admitting one and not the other would draw an
-      // arrow from nowhere.
-      if (!participants.includes(from.path) && !admit(from.path)) return;
-      if (!admit(to.path)) continue;
+      // arrow from nowhere, and admitting the caller for a callee that is then
+      // refused leaves a lifeline with nothing attached to it.
+      const needed = Number(!participants.includes(from.path)) + Number(!participants.includes(to.path));
+      if (participants.length + needed > o.maxParticipants) {
+        truncated = true;
+        continue;
+      }
+      admit(from.path);
+      admit(to.path);
 
       steps.push({ fromPath: from.path, fromSymbol: from.name, toPath: to.path, toSymbol: to.name, line });
       walk(to, depth + 1);

@@ -104,3 +104,19 @@ test("assemble: embeddings surface a semantically related off-graph file", async
   });
   assert.ok(ctx.items.some((i) => i.kind === "related"), "a semantic neighbor should appear");
 });
+
+test("a rule applies to the files that changed, not to the files that call them", async () => {
+  const src = { "lib/a.ts": "export function alpha() {\n  return 1;\n}\n", "web/b.ts": 'import { alpha } from "../lib/a";\nexport function beta() {\n  return alpha();\n}\n' };
+  const index = new CodeIndex(new HeuristicParser());
+  index.indexFiles(Object.entries(src).map(([path, content]) => ({ path, content })));
+  const rule = (id: string, glob: string) => ({ id, description: id, appliesTo: [glob], severity: "medium", category: "standards", enforcement: "advisory" as const, body: id, source: "repo" as const });
+  const huge = "x".repeat(60_000);
+  const ctx = await new ContextAssembler({ index, files: new MapFileReader(src) }).assemble({
+    org: "o",
+    includeDiff: false,
+    diff: `diff --git a/lib/a.ts b/lib/a.ts\n--- a/lib/a.ts\n+++ b/lib/a.ts\n@@ -1,3 +1,3 @@\n export function alpha() {\n-  return 0;\n+  return 1; // ${huge}\n }\n`,
+    rules: [rule("lib-rule", "lib/**"), rule("web-rule", "web/**")],
+  });
+  assert.deepEqual(ctx.items.filter((i) => i.kind === "rule").map((i) => i.title), ["Repository rule: lib-rule"]);
+  assert.ok(ctx.items.some((i) => i.kind === "caller"), "a large diff no longer evicts the callers");
+});

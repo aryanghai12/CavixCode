@@ -128,7 +128,7 @@ export class RestBitbucketClient implements ReviewPlatform {
 
   private async headers(ref: PullRef): Promise<Record<string, string>> {
     return {
-      authorization: `Bearer ${await this.tokens.token(ref.owner)}`,
+      authorization: `Bearer ${await this.tokens.token(ref.workspace ?? ref.owner)}`,
       accept: "application/json",
       "user-agent": "cavix-orchestrator",
     };
@@ -301,13 +301,22 @@ export class RestBitbucketClient implements ReviewPlatform {
     return { id: c?.id ?? 0, htmlUrl: this.prUrl(ref) };
   }
 
-  async findComment(ref: PullRef, marker: string): Promise<{ id: number } | null> {
-    const page = await this.json<{ values?: Array<{ id: number; content?: { raw?: string } }> }>(
+  async findComment(ref: PullRef, marker: string): Promise<{ id: number; body?: string } | null> {
+    // Newest first. The default order is oldest first, so on a busy pull request
+    // our own comment was past the end of the only page this reads.
+    const page = await this.json<{ values?: Array<{ id: number; deleted?: boolean; content?: { raw?: string } }> }>(
       ref,
-      `${this.prPath(ref)}/comments?pagelen=100`,
+      `${this.prPath(ref)}/comments?pagelen=100&sort=-created_on`,
     );
-    const found = (page?.values ?? []).reverse().find((c) => (c.content?.raw ?? "").includes(marker));
-    return found ? { id: found.id } : null;
+    const found = (page?.values ?? [])
+      .filter((c) => c.deleted !== true && (c.content?.raw ?? "").includes(marker))
+      .sort((a, b) => b.id - a.id)[0];
+    return found ? { id: found.id, ...(found.content?.raw ? { body: found.content.raw } : {}) } : null;
+  }
+
+  /** Delete one of our own comments. A missing one is a success. */
+  async deleteComment(ref: PullRef, commentId: number): Promise<void> {
+    await this.json(ref, `${this.prPath(ref)}/comments/${commentId}`, { method: "DELETE" });
   }
 
   async updateComment(ref: PullRef, commentId: number, body: string): Promise<void> {

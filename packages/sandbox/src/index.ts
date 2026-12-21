@@ -20,7 +20,11 @@ export function selectBackend(
       return new LocalSandboxBackend(warn);
     case "docker":
       return new DockerSandboxBackend(warn);
+    case "cloudflare":
+      // It needs a Workers environment binding, which an environment variable
+      // cannot carry, so it is constructed by the Worker that holds one.
+      throw new Error("the cloudflare sandbox backend cannot be selected by name: construct CloudflareSandboxBackend({ env }) inside a Worker");
     default:
-      throw new Error(`unknown sandbox backend "${name}" (use local|docker|cloudflare)`);
+      throw new Error(`unknown sandbox backend "${name}" (use local|docker)`);
   }
 }

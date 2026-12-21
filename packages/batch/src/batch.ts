@@ -46,29 +46,45 @@ export async function runBatchModernization(targets: MigrationTarget[], opts: Ba
   const results: BatchChangeResult[] = new Array(targets.length);
   let done = 0;
 
-  // Simple bounded-concurrency pool — migrations verify in parallel sandboxes.
+  // Changes to ONE file run one after another, each on top of the last verified
+  // one. Run independently, two fixes to a file produced two versions of it, each
+  // missing the other, and the pull request kept whichever was written last.
+  const files = new Map<string, number[]>();
+  targets.forEach((t, i) => {
+    const key = `${t.repo}\u0000${t.file.path}`;
+    const list = files.get(key);
+    if (list) list.push(i);
+    else files.set(key, [i]);
+  });
+  const queue = [...files.values()];
+
+  // Simple bounded-concurrency pool: different files verify in parallel sandboxes.
   let next = 0;
   async function worker() {
     while (true) {
-      const i = next++;
-      if (i >= targets.length) return;
-      results[i] = await processOne(targets[i], opts.verifier, scaffolding);
-      opts.onProgress?.(++done, targets.length);
+      const group = queue[next++];
+      if (!group) return;
+      let content = targets[group[0]].file.content;
+      for (const i of group) {
+        results[i] = await processOne(targets[i], content, opts.verifier, scaffolding);
+        content = results[i].newContent ?? content;
+        opts.onProgress?.(++done, targets.length);
+      }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
 
   const verifiedCount = results.filter((r) => r.verified).length;
   const proposedCount = results.filter((r) => r.proposed).length;
   return { results, proposedCount, verifiedCount, excludedCount: proposedCount - verifiedCount };
 }
 
-async function processOne(t: MigrationTarget, verifier: Verifier, scaffolding: Array<{ path: string; content: string }>): Promise<BatchChangeResult> {
-  const proposal = proposeModernization(t.finding, t.file.content);
+async function processOne(t: MigrationTarget, content: string, verifier: Verifier, scaffolding: Array<{ path: string; content: string }>): Promise<BatchChangeResult> {
+  const proposal = proposeModernization(t.finding, content);
   if (!proposal) {
     return { repo: t.repo, path: t.file.path, proposed: false, verified: false, status: "SKIPPED", reason: "no migration template for this finding" };
   }
-  const newContent = applyMigration(t.file.content, proposal.migration);
+  const newContent = applyMigration(content, proposal.migration, t.finding.line);
   const ctx = { org: "batch", files: [...scaffolding, { path: t.file.path, content: newContent }] };
   const vm = await verifyModernization(proposal, verifier, ctx);
   return {
@@ -83,7 +99,10 @@ async function processOne(t: MigrationTarget, verifier: Verifier, scaffolding: A
   };
 }
 
-/** Group verified changes by repo (each group → one human-approvable PR). */
+/**
+ * Group verified changes by repo (each group → one human-approvable PR). When a
+ * file has several, the last one carries all of them.
+ */
 export function verifiedChangesByRepo(result: BatchResult): Map<string, BatchChangeResult[]> {
   const byRepo = new Map<string, BatchChangeResult[]>();
   for (const r of result.results) {
@@ -95,14 +114,15 @@ export function verifiedChangesByRepo(result: BatchResult): Map<string, BatchCha
 }
 
 // Replace the migration's `before` line with `after`, preserving indentation.
-function applyMigration(content: string, migration: Migration): string {
+// The finding's own line first: the same statement often appears more than once,
+// and rewriting the first occurrence fixes code nobody reported.
+function applyMigration(content: string, migration: Migration, line: number): string {
   const lines = content.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim() === migration.before.trim()) {
-      const indent = lines[i].slice(0, lines[i].length - lines[i].trimStart().length);
-      lines[i] = indent + migration.after.trim();
-      break;
-    }
+  const is = (i: number) => lines[i]?.trim() === migration.before.trim();
+  const at = is(line - 1) ? line - 1 : lines.findIndex((_, i) => is(i));
+  if (at !== -1) {
+    const indent = lines[at].slice(0, lines[at].length - lines[at].trimStart().length);
+    lines[at] = indent + migration.after.trim();
   }
   return lines.join("\n");
 }

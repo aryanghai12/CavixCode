@@ -19,7 +19,7 @@ export const bannedImport: PolicyRule = {
       const lines = file.content.split("\n");
       for (let i = 0; i < lines.length; i++) {
         const mod = importedModule(lines[i]);
-        if (mod && bannedSet.has(mod)) {
+        if (mod && isBanned(mod, bannedSet)) {
           out.push({
             path: file.path,
             line: i + 1,
@@ -32,12 +32,17 @@ export const bannedImport: PolicyRule = {
   },
 };
 
+/** A subpath import (`lodash/fp`, `os.path`) is an import of the module. */
+function isBanned(mod: string, banned: Set<string>): boolean {
+  return [...banned].some((b) => mod === b || mod.startsWith(`${b}/`) || mod.startsWith(`${b}.`));
+}
+
 function importedModule(line: string): string | null {
   let m = /^\s*import\s+(?:[^"']*\s+from\s+)?["']([^"']+)["']/.exec(line);
   if (m) return m[1];
   m = /\brequire\(\s*["']([^"']+)["']\s*\)/.exec(line);
   if (m) return m[1];
-  m = /^\s*from\s+([\w.]+)\s+import\b/.exec(line);
+  m = /^\s*from\s+([\w.]+)\s+import\b/.exec(line) ?? /^\s*import\s+([\w.]+)\s*(?:as\s+\w+\s*)?(?:#.*)?$/.exec(line);
   if (m) return m[1];
   return null;
 }

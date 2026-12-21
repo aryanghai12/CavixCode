@@ -12,7 +12,7 @@ import {
 
 // DockerSandbox: the real isolating backend for the MVP. A long-lived container
 // is provisioned with hard CPU/memory caps and NO network by default; per-exec
-// wall-clock caps are enforced by killing the exec. The container is force-removed
+// wall-clock caps are enforced by killing the exec and everything it started. The container is force-removed
 // on destroy. (Firecracker/gVisor will implement this same port for self-host /
 // air-gapped; Cloudflare Sandbox SDK is the managed alternate.)
 //
@@ -29,7 +29,12 @@ function dockerNetworkArgs(net: NetworkPolicy | undefined, warn: (m: string) => 
 interface RunOpts {
   input?: string;
   timeoutMs?: number;
+  /** Keep only the tail of the output. Off for `readFile`, which needs it all. */
+  capOutput?: boolean;
 }
+
+/** The most output kept per stream, matching the Local backend. */
+const MAX_OUTPUT = 1_000_000;
 
 function runDocker(args: string[], opts: RunOpts = {}): Promise<ExecResult> {
   const start = Date.now();
@@ -44,12 +49,18 @@ function runDocker(args: string[], opts: RunOpts = {}): Promise<ExecResult> {
           child.kill("SIGKILL");
         }, opts.timeoutMs)
       : null;
+    // A docker client that dies early closes this pipe, and an unhandled EPIPE
+    // takes the whole orchestrator down instead of failing one verification.
+    child.stdin?.on("error", () => undefined);
     if (opts.input !== undefined) {
       child.stdin?.write(opts.input);
       child.stdin?.end();
     }
-    child.stdout?.on("data", (d) => (stdout += d.toString()));
-    child.stderr?.on("data", (d) => (stderr += d.toString()));
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    const keep = (s: string) => (opts.capOutput && s.length > MAX_OUTPUT ? s.slice(s.length - MAX_OUTPUT) : s);
+    child.stdout?.on("data", (d: string) => (stdout = keep(stdout + d)));
+    child.stderr?.on("data", (d: string) => (stderr = keep(stderr + d)));
     child.on("error", (err) => {
       if (timer) clearTimeout(timer);
       resolve({ code: -1, stdout, stderr: stderr + String(err), timedOut, durationMs: Date.now() - start });
@@ -128,7 +139,7 @@ class DockerSandboxInstance implements Sandbox {
     return containerPath(this.workdir, relPath);
   }
 
-  exec(cmd: string, args: string[], opts: ExecOptions = {}): Promise<ExecResult> {
+  async exec(cmd: string, args: string[], opts: ExecOptions = {}): Promise<ExecResult> {
     const envArgs: string[] = [];
     for (const [k, v] of Object.entries(opts.env ?? {})) envArgs.push("-e", `${k}=${v}`);
     // The working directory is confined too. A `cwd` that climbed out would run
@@ -138,9 +149,15 @@ class DockerSandboxInstance implements Sandbox {
     // Setups name the host's own node binary (`process.execPath`), which is a
     // path that does not exist inside the container. Inside it, it is `node`.
     const bin = cmd === process.execPath ? "node" : cmd;
-    return runDocker(["exec", "-w", wd, ...envArgs, this.id, bin, ...args], {
+    const r = await runDocker(["exec", "-w", wd, ...envArgs, this.id, bin, ...args], {
       timeoutMs: opts.timeoutMs ?? this.defaultTimeout,
+      capOutput: true,
     });
+    // Killing the docker client leaves the process running INSIDE the container,
+    // where it goes on eating the CPU the next step is timed against. The
+    // container's own first process is exempt from this, so it stays up.
+    if (r.timedOut) await runDocker(["exec", this.id, "sh", "-c", "kill -9 -1"], { timeoutMs: 10_000 });
+    return r;
   }
 
   async destroy(): Promise<void> {
@@ -170,8 +187,14 @@ export class DockerSandboxBackend implements SandboxBackend {
       ...dockerNetworkArgs(spec.network, this.warn),
       "--cpus", String(limits.cpus),
       "--memory", `${limits.memoryMb}m`,
+      // No swap on top of the memory cap, no Linux capabilities, and no way to
+      // gain any: nothing a unit test does needs them.
+      "--memory-swap", `${limits.memoryMb}m`,
+      "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "--pids-limit", "256",
       "--read-only", "--tmpfs", "/work:rw,exec",
+      // Compilers need a scratch directory and a cache; the rootfs is read-only.
+      "--tmpfs", "/tmp:rw,exec", "-e", "HOME=/tmp",
       "-w", "/work",
       image, "sh", "-c", "tail -f /dev/null",
     ];

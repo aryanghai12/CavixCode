@@ -33,8 +33,10 @@ export class AuditLog {
   }
 
   append(actor: string, action: string, target: string, meta: Record<string, unknown> = {}): AuditEntry {
+    // `meta` is copied: a caller reusing its object would otherwise edit history
+    // and make an untouched chain report itself as tampered with.
     const prevHash = this.entries.length ? this.entries[this.entries.length - 1].hash : GENESIS;
-    const base = { seq: this.entries.length, at: this.clock(), actor, action, target, meta, prevHash };
+    const base = { seq: this.entries.length, at: this.clock(), actor, action, target, meta: structuredClone(meta), prevHash };
     const entry: AuditEntry = { ...base, hash: entryHash(base) };
     this.entries.push(entry);
     return entry;

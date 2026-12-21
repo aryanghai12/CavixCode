@@ -24,8 +24,8 @@ EXCEPTION
 END;
 `;
 
-const CFILE = `#include <string.h>
-void copy_name(char *dst, char *src) {
+const CFILE = `static char dst[64];
+void copy_name(char *src) {
     strcpy(dst, src);
 }
 `;
@@ -95,4 +95,27 @@ test("modernization: a migration is proposed and verified through Stage 10 befor
 test("parseLegacy: detects language by extension", () => {
   assert.equal(parseLegacy("x.cbl", "").length, 0); // empty but no throw
   assert.ok(parseLegacy("p.pls", "PROCEDURE foo IS BEGIN END;").some((s) => s.name === "foo"));
+});
+
+test("modernization rewrites the call and keeps the rest of the line", () => {
+  const at = (path: string, content: string, ruleId: string) =>
+    proposeModernization({ path, line: 1, severity: "high", category: "security", title: "", body: "", source: "sast", confidence: 1, ruleId }, content)?.migration.after;
+  assert.equal(
+    at("a.c", "if (ok) strcpy(buf, name);", "cpp/unsafe-string"),
+    "if (ok) (strncpy(buf, name, sizeof(buf) - 1), buf[sizeof(buf) - 1] = '\\0');",
+  );
+  assert.equal(at("a.c", "void f(char *d, char *s) { strcpy(d, s); }", "cpp/unsafe-string"), undefined, "sizeof a pointer is not a bound");
+  assert.equal(
+    at("a.pls", "EXECUTE IMMEDIATE 'SELECT * FROM u WHERE id = ' || p_id || ' AND n = ''' || p_n || '''';", "plsql/dynamic-sql-concat"),
+    "EXECUTE IMMEDIATE 'SELECT * FROM u WHERE id = :1 AND n = :2' USING p_id, p_n;",
+  );
+});
+
+test("rules that name a context check for it", () => {
+  const ids = (path: string, content: string) => analyzeLegacy([{ path, content }]).findings.map((f) => f.ruleId);
+  assert.deepEqual(ids("a.sql", "BEGIN\n  UPDATE t SET x = 1;\n  COMMIT;\nEND;\n"), []);
+  assert.deepEqual(ids("a.sql", "FOR r IN c LOOP\n  COMMIT;\nEND LOOP;\nCOMMIT;\n"), ["plsql/commit-in-loop"]);
+  assert.deepEqual(ids("a.c", "char *p = malloc(10);\nif (!p) return;\n"), []);
+  assert.deepEqual(ids("a.c", "char *p = malloc(10);\np[0] = 1;\n"), ["cpp/malloc-unchecked"]);
+  assert.deepEqual(ids("a.tf", 'resource "aws_security_group" "x" {\n  egress {\n    cidr_blocks = ["0.0.0.0/0"]\n  }\n}\n'), []);
 });

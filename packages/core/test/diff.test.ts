@@ -89,3 +89,24 @@ new file mode 100644
   assert.equal(file.path, "src/new.ts");
   assert.deepEqual([...(commentableLines([file]).get("src/new.ts") ?? [])], [1]);
 });
+
+test("a file git shows no hunks for is still in the diff", () => {
+  const files = parseUnifiedDiff(
+    [
+      "diff --git a/img/logo one.png b/img/logo one.png", "new file mode 100644", "index 000..111", "Binary files /dev/null and b/img/logo one.png differ",
+      "diff --git a/run.sh b/run.sh", "old mode 100644", "new mode 100755",
+      "diff --git a/gone.txt b/gone.txt", "deleted file mode 100644", "index e69de29..0000000",
+      "",
+    ].join("\n"),
+  );
+  assert.deepEqual(files.map((f) => [f.path, f.deleted, f.added ?? false]), [
+    ["img/logo one.png", false, true],
+    ["run.sh", false, false],
+    ["gone.txt", true, false],
+  ]);
+});
+
+test("git's quoted paths are read as the real file name", () => {
+  const [f] = parseUnifiedDiff('diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"\n--- "a/caf\\303\\251.ts"\n+++ "b/caf\\303\\251.ts"\n@@ -1 +1 @@\n-a\n+b\n');
+  assert.equal(f.path, "café.ts");
+});

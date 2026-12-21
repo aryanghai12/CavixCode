@@ -193,7 +193,7 @@ test("a purge check that blows up costs the proof, never the review", async () =
   await collector.onTeardown({ id: "s", backend: "docker", workdir: "/work" } as never);
 
   const a = collector.finish({ org: "acme" });
-  assert.equal(a.sandboxes, 0, "the entry is simply missing");
+  assert.equal(a.sandboxes, 1, "a teardown nobody could verify is counted, not hidden");
   assert.equal(a.verdict, "unverified", "which reads as unverified, the truth");
   assert.equal(collector.violated(), false, "and is not confused with a violation");
   assert.match(errors[0], /could not verify a sandbox was destroyed/);

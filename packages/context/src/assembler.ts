@@ -23,6 +23,15 @@ export interface AssembleInput {
    * them twice is how the two end up disagreeing about what the rules say.
    */
   rules?: readonly RepoRule[];
+  /**
+   * Put the diff itself in the context block. Default true.
+   *
+   * A caller that already shows the model the diff passes false. Otherwise the
+   * diff is sent twice, and worse, it is packed FIRST into the budget meant for
+   * everything else: past about 24k characters it evicted the team's rules and
+   * every caller, so the biggest changes were reviewed with no context at all.
+   */
+  includeDiff?: boolean;
 }
 
 export interface ContextAssemblerOptions {
@@ -68,7 +77,12 @@ export class ContextAssembler {
     const items: ContextItem[] = [];
 
     // 1. The diff itself — always the top priority.
-    items.push(this.item("diff", "Change under review (diff)", input.diff, 100));
+    if (input.includeDiff !== false) items.push(this.item("diff", "Change under review (diff)", input.diff, 100));
+
+    // What the change touched, read from the change. The blast radius is not
+    // that list: it adds the files that CALL the change, and omits any file the
+    // parser found no symbol in, such as a migration or a config.
+    const changedPaths = parseUnifiedDiff(input.diff).map((f) => f.path);
 
     // 1b. The team's own rules, selected by a glob match against the changed
     // paths and by nothing else.
@@ -83,7 +97,7 @@ export class ContextAssembler {
     // team's own rule applies on Tuesday and not on Wednesday, with nothing in
     // the trace to explain why.
     if (input.rules && input.rules.length > 0) {
-      items.push(...ruleItems(input.rules, blast.files.length > 0 ? blast.files : parseUnifiedDiff(input.diff).map((f) => f.path)));
+      items.push(...ruleItems(input.rules, changedPaths));
     }
 
     // 2. Cross-file callers — the recall win: code the diff can break, in OTHER
@@ -105,7 +119,7 @@ export class ContextAssembler {
 
     // 4. Past PR discussions on the touched files — institutional memory.
     if (this.opts.discussions) {
-      const ds = await this.opts.discussions.forFiles(blast.files);
+      const ds = await this.opts.discussions.forFiles([...new Set([...changedPaths, ...blast.files])]);
       for (const d of ds) items.push(this.discussionItem(d));
     }
 

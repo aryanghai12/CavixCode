@@ -152,9 +152,18 @@ function runProcess(cmd: string, args: string[]): Promise<{ code: number; stdout
     let stdout = "";
     try {
       const child = spawn(cmd, args, { shell: false });
+      // A Docker daemon that accepts the connection and never answers would
+      // otherwise hold the review open forever, for the sake of its receipt.
+      const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
       child.stdout?.on("data", (d) => (stdout += d.toString()));
-      child.on("error", () => resolve({ code: -1, stdout }));
-      child.on("close", (code) => resolve({ code: code ?? -1, stdout }));
+      child.on("error", () => {
+        clearTimeout(timer);
+        resolve({ code: -1, stdout });
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code: code ?? -1, stdout });
+      });
     } catch {
       resolve({ code: -1, stdout });
     }

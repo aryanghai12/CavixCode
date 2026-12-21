@@ -82,3 +82,18 @@ test("still off by default: compiled standards with enabled:false emit nothing",
   const findings = engine.evaluate({ files: [{ path: "x.js", content: "console.log(1)\n" }] }, compiled.config);
   assert.equal(findings.length, 0);
 });
+
+test("compile: the module banned is the one the sentence names", () => {
+  const hits = (rule: string, path: string, content: string) => {
+    const r = compileEnglishRule(rule);
+    assert.ok(r.ok, rule);
+    return r.rule.evaluate({ files: [{ path, content }], options: {} }).length;
+  };
+  for (const s of ["Disallow importing the moment package", "Do not use the moment library", "Ban the use of moment as a dependency", "No imports of `moment`"]) {
+    assert.equal(hits(s, "a.ts", 'import m from "moment";'), 1, s);
+    assert.equal(hits(s, "a.ts", 'import m from "momentum";'), 0, s);
+  }
+  assert.equal(hits("Ban the pickle module", "a.py", "import pickle\n"), 1);
+  assert.equal(hits("Files must not exceed 3 lines", "a.ts", "1\n2\n3\n"), 0, "three lines and a trailing newline is three lines");
+  assert.equal(hits("Files must not exceed 3 lines", "a.ts", "1\n2\n3\n4\n"), 1);
+});

@@ -85,11 +85,17 @@ export function preMergeUnavailable(rules: string[], reason: string): PreMergeRe
  *
  * `addedLines` maps path → the new-file line numbers the diff adds. Omit it to
  * scan whole files (used by direct callers that have no diff).
+ *
+ * A rule that found nothing is only a pass if every changed file was read. With
+ * some missing it is reported as not run, naming them: half a scan that says
+ * "pass" is the one answer a gate must never give.
  */
 export function runPreMergeChecks(
   rules: string[],
   files: SourceFile[],
   addedLines?: Map<string, Set<number>>,
+  /** Changed files that could not be read, and were therefore not checked. */
+  unread: readonly string[] = [],
 ): PreMergeResult {
   if (rules.length === 0) return emptyResult();
   // Rules the owner is relying on, but nothing to scan: that is a gate that did
@@ -132,6 +138,16 @@ export function runPreMergeChecks(
       immutable: true,
     }));
     allFindings.push(...findings);
+
+    if (violations.length === 0 && unread.length > 0) {
+      checks.push({
+        rule,
+        status: "skipped",
+        detail: `Cavix could not run this check on every file: ${unread.slice(0, 3).join(", ")}${unread.length > 3 ? ` and ${unread.length - 3} more` : ""} could not be read.`,
+        findings: [],
+      });
+      continue;
+    }
 
     checks.push({
       rule,

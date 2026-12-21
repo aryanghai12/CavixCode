@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Finding } from "@cavix/core";
 import { LocalSandboxBackend, FakeSandboxBackend } from "@cavix/sandbox";
-import { Verifier, FakeTestGenerator, verifyAndFilter, SECURE_SPEC, reproPath } from "@cavix/verifier";
+import { Verifier, FakeTestGenerator, verifyAndFilter, SECURE_SPEC, reproPath, detectSetup } from "@cavix/verifier";
 
 function finding(p: Partial<Finding>): Finding {
   return { path: "calc.mjs", line: 1, severity: "high", category: "correctness", title: "bug", body: "b", source: "llm", confidence: 0.7, ...p };
@@ -240,4 +240,54 @@ test("a repro is never written over a file of the repository", () => {
   assert.equal(reproPath("services/x/test/archive.test.ts", files, "case.repro.test.mjs"), "services/x/test/archive.cavix-repro.test.ts");
   assert.equal(reproPath("services/x/test/new.repro.test.mjs", files, "case.repro.test.mjs"), "services/x/test/new.repro.test.mjs");
   assert.equal(reproPath("", files, "case.repro.test.mjs"), "case.repro.test.mjs");
+});
+
+// ── a test that never ran is not a proof ────────────────────────────────────
+
+const generic = (semantics: "test-fails-on-bug" | "exploit-passes-on-vuln", testCode: string, fix?: { path: string; content: string }) =>
+  new Verifier({ sandbox: new LocalSandboxBackend(), testGen: new FakeTestGenerator(() => ({ testPath: "x.repro.test.mjs", testCode, semantics, ...(fix ? { fix } : {}) })) });
+const CORRECT = { org: "acme", files: [{ path: "calc.mjs", content: FIXED }] };
+
+test("a reproduction that cannot load is inconclusive, never VERIFIED", async () => {
+  // Correct code, three broken tests. Each exits non-zero.
+  for (const code of ['import { nope } from "./missing.mjs"; nope();', "this is not javascript (", 'import { nope } from "./calc.mjs"; nope();']) {
+    const res = await generic("test-fails-on-bug", code).verify(finding({}), CORRECT);
+    assert.equal(res.status, "INCONCLUSIVE", code);
+  }
+});
+
+test("a sandbox without the toolchain is inconclusive", async () => {
+  for (const r of [{ code: 127 }, { code: -1 }, { code: 1, timedOut: true }, { code: 1, stderr: "exec: python: executable file not found in $PATH" }]) {
+    const v = new Verifier({ sandbox: new FakeSandboxBackend(() => r), testGen: new FakeTestGenerator(() => ({ testPath: "x.repro.test.mjs", testCode: "x", semantics: "test-fails-on-bug" })) });
+    assert.equal((await v.verify(finding({}), CORRECT)).status, "INCONCLUSIVE");
+  }
+});
+
+test("a fix that does not parse has not fixed the exploit", async () => {
+  const res = await generic("exploit-passes-on-vuln", EXPLOIT_TEST, { path: "auth.mjs", content: "export function login( {" }).verify(
+    finding({ path: "auth.mjs", category: "security" }),
+    { org: "acme", files: [{ path: "auth.mjs", content: VULN_AUTH }] },
+  );
+  assert.equal(res.status, "VERIFIED");
+  assert.equal(res.fixWorks, false);
+});
+
+test("no sandbox on this host costs the proof, not the review", async () => {
+  const down = { name: "down", provision: async () => { throw new Error("docker is not running"); } };
+  const v = new Verifier({ sandbox: down, testGen: new FakeTestGenerator(() => ({ testPath: "x.test.mjs", testCode: "x", semantics: "test-fails-on-bug" })) });
+  const out = await verifyAndFilter([finding({}), finding({ title: "two" })], CORRECT, v);
+  assert.equal(out.surfaced.length, 2);
+  assert.equal(out.verifiedCount, 0);
+});
+
+test("the toolchain follows the file the finding is in", () => {
+  const files = [{ path: "go.mod" }, { path: "svc/app.py" }, { path: "requirements.txt" }];
+  assert.equal(detectSetup(files, "svc/app.py")?.language, "python");
+  assert.equal(detectSetup(files, "main.go")?.language, "go");
+  assert.deepEqual(detectSetup(files, "main.go")?.runTest("pkg/a_test.go", "func TestA(t *testing.T) {}").args, ["test", "-run", "^(TestA)$", "-v", "./pkg"]);
+});
+
+test("a SyntaxError the code under test throws is still a reproduction", async () => {
+  const code = 'import { test } from "node:test"; test("parses", () => { JSON.parse("{x"); });';
+  assert.equal((await generic("test-fails-on-bug", code).verify(finding({}), CORRECT)).status, "VERIFIED");
 });

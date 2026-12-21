@@ -127,7 +127,7 @@ export class RestBitbucketServerClient implements ReviewPlatform {
   private async headers(ref: PullRef): Promise<Record<string, string>> {
     return {
       // Data Center HTTP access tokens are bearer tokens, unlike Azure's PATs.
-      authorization: `Bearer ${await this.tokens.token(ref.owner)}`,
+      authorization: `Bearer ${await this.tokens.token(ref.workspace ?? ref.owner)}`,
       accept: "application/json",
       "user-agent": "cavix-orchestrator",
     };
@@ -309,7 +309,9 @@ export class RestBitbucketServerClient implements ReviewPlatform {
    * would be wrong the moment a deployment changed its token.
    */
   private async setParticipantStatus(ref: PullRef, status: "NEEDS_WORK" | "UNAPPROVED"): Promise<void> {
-    const me = await this.whoAmI();
+    // Asked as THIS workspace. The identity probe has no workspace, so it had no
+    // token either, came back anonymous, and the flag was never set at all.
+    const me = await this.whoAmI(ref);
     if (!me.login) return;
     await this.json(ref, `${this.prPath(ref)}/participants/${encodeURIComponent(me.login)}`, {
       method: "PUT",
@@ -330,9 +332,17 @@ export class RestBitbucketServerClient implements ReviewPlatform {
     return { id: c?.id ?? 0, htmlUrl: this.prUrl(ref) };
   }
 
-  async findComment(ref: PullRef, marker: string): Promise<{ id: number } | null> {
-    const found = (await this.activityComments(ref)).reverse().find((c) => (c.text ?? "").includes(marker));
-    return found?.id ? { id: found.id } : null;
+  async findComment(ref: PullRef, marker: string): Promise<{ id: number; body?: string } | null> {
+    // The feed is newest first; the highest id is the latest either way.
+    const found = (await this.activityComments(ref))
+      .filter((c) => c.id && (c.text ?? "").includes(marker))
+      .sort((a, b) => (b.id ?? 0) - (a.id ?? 0))[0];
+    return found?.id ? { id: found.id, ...(found.text ? { body: found.text } : {}) } : null;
+  }
+
+  /** Delete one of our own comments. A missing one is a success. */
+  async deleteComment(ref: PullRef, commentId: number): Promise<void> {
+    await this.deleteReviewComment(ref, commentId);
   }
 
   /**
@@ -536,9 +546,9 @@ export class RestBitbucketServerClient implements ReviewPlatform {
    * the same header with the value "anonymous", which is reported as unknown
    * rather than as a login.
    */
-  async whoAmI(): Promise<AuthIdentity> {
+  async whoAmI(as?: PullRef): Promise<AuthIdentity> {
     try {
-      const probe: PullRef = { owner: "", repo: "", number: 0, headSha: "", installationId: 0 };
+      const probe: PullRef = as ?? { owner: "", repo: "", number: 0, headSha: "", installationId: 0 };
       const res = await this.fetchImpl(`${this.api}/projects?limit=1`, { headers: await this.headers(probe) });
       const login = res.headers.get("x-ausername") ?? "";
       if (login && login.toLowerCase() !== "anonymous") return { kind: "user", login };

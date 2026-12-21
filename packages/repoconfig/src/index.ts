@@ -1,5 +1,9 @@
 export {
   loadRepoConfig,
+  readRepoOverrides,
+  TONES,
+  type RepoOverrides,
+  type RepoTone,
   shouldReviewPath,
   isAgentEnabled,
   matchGlob,

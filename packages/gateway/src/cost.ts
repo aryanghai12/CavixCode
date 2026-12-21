@@ -14,15 +14,20 @@ export interface ModelPrice {
 
 export const DEFAULT_PRICING: Record<string, ModelPrice> = {
   // Claude family (default routing: Opus reason / Sonnet build / Haiku compress).
+  "claude-fable-5-2": { inputPerMTok: 8, outputPerMTok: 40 },
+  "claude-fable-5-1": { inputPerMTok: 10, outputPerMTok: 50 },
+  "claude-fable-5": { inputPerMTok: 10, outputPerMTok: 50 },
+  "claude-opus-5-5": { inputPerMTok: 4, outputPerMTok: 20 },
   "claude-opus-5": { inputPerMTok: 5, outputPerMTok: 25 },
   "claude-opus-4-8": { inputPerMTok: 5, outputPerMTok: 25 },
   "claude-opus-4-7": { inputPerMTok: 5, outputPerMTok: 25 },
-  // Sonnet 5 list price. An introductory $2/$10 runs through 2026-08-31; we bill
-  // the list rate so an org is never under-quoted when the promo ends.
-  "claude-sonnet-5": { inputPerMTok: 3, outputPerMTok: 15 },
+  "claude-opus-4-6": { inputPerMTok: 5, outputPerMTok: 25 },
+  "claude-sonnet-5-5": { inputPerMTok: 2, outputPerMTok: 10 },
+  "claude-sonnet-5": { inputPerMTok: 2, outputPerMTok: 10 },
   "claude-sonnet-4-6": { inputPerMTok: 3, outputPerMTok: 15 },
+  // Prompts up to 100K tokens; the provider bills longer ones at a higher rate.
+  "claude-haiku-5-5": { inputPerMTok: 0.1, outputPerMTok: 0.5 },
   "claude-haiku-4-5": { inputPerMTok: 1, outputPerMTok: 5 },
-  "claude-haiku-4-5-20251001": { inputPerMTok: 1, outputPerMTok: 5 },
   // Google Gemini.
   "gemini-2.5-pro": { inputPerMTok: 1.25, outputPerMTok: 10 },
   "gemini-2.5-flash": { inputPerMTok: 0.3, outputPerMTok: 2.5 },
@@ -37,13 +42,28 @@ export const DEFAULT_PRICING: Record<string, ModelPrice> = {
   "fake-model": { inputPerMTok: 0, outputPerMTok: 0 },
 };
 
+/**
+ * The price row for a model id, tolerating the snapshot suffix providers add.
+ *
+ * Ask OpenAI for `gpt-4o` and the response says `gpt-4o-2024-08-06`; Anthropic
+ * answers an alias with `...-20251001`. An exact lookup missed both, so real
+ * spend was recorded as zero for whole providers.
+ */
+export function priceFor(
+  model: string,
+  pricing: Record<string, ModelPrice> = DEFAULT_PRICING,
+): ModelPrice | undefined {
+  const own = (id: string) => (Object.hasOwn(pricing, id) ? pricing[id] : undefined);
+  return own(model) ?? own(model.replace(/-(?:\d{4}-\d{2}-\d{2}|\d{8}|latest)$/, ""));
+}
+
 /** computeCostUsd converts a usage record into dollars under a pricing table. */
 export function computeCostUsd(
   model: string,
   usage: LLMUsage,
   pricing: Record<string, ModelPrice> = DEFAULT_PRICING,
 ): number {
-  const p = pricing[model];
+  const p = priceFor(model, pricing);
   if (!p) return 0;
   const cost =
     (usage.inputTokens / 1_000_000) * p.inputPerMTok +

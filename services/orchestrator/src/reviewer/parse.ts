@@ -33,28 +33,32 @@ export interface ParsedReview {
 export function parseModelReview(text: string): ParsedReview {
   const json = extractJsonObject(text);
   let raw: unknown;
-  if (json === null) {
+  let invalid = "";
+  if (json !== null) {
+    try {
+      raw = JSON.parse(json);
+    } catch (err) {
+      // One bad escape in one finding. The rest of the reply is still readable,
+      // so it goes through the same recovery as a reply that was cut off.
+      invalid = (err as Error).message;
+    }
+  }
+  if (json === null || invalid !== "") {
     // A reply cut off at the output limit has no closing brace. Recover what
     // closed before the cut rather than failing the review or, worse, reading
     // it as a clean one.
     const findings = salvageArrayObjects(text, "findings");
     const summary = /"summary"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text)?.[1];
     if (findings.length === 0 && summary === undefined) {
-      throw new Error("model reply contained no JSON object");
+      throw new Error(invalid !== "" ? `model reply was not valid JSON: ${invalid}` : "model reply contained no JSON object");
     }
     raw = {
-      summary: summary !== undefined ? JSON.parse(`"${summary}"`) : "",
+      summary: summary !== undefined ? readString(summary) : "",
       findings,
       walkthrough: salvageArrayObjects(text, "walkthrough"),
       changes: salvageArrayObjects(text, "changes"),
       releaseNotes: salvageArrayObjects(text, "releaseNotes"),
     };
-  } else {
-    try {
-      raw = JSON.parse(json);
-    } catch (err) {
-      throw new Error(`model reply was not valid JSON: ${(err as Error).message}`);
-    }
   }
   if (typeof raw !== "object" || raw === null) {
     throw new Error("model reply JSON was not an object");
@@ -108,6 +112,30 @@ export function parseModelReview(text: string): ParsedReview {
     diagram: coerceDiagram(obj.sequenceDiagram ?? obj.diagram),
     findings,
   };
+}
+
+function readString(escaped: string): string {
+  try {
+    return JSON.parse(`"${escaped}"`) as string;
+  } catch {
+    return escaped;
+  }
+}
+
+/** The rows of `key` in a reply, whether or not the whole of it parses. */
+function rowsOf(text: string, key: string, what: string): unknown[] {
+  const json = extractJsonObject(text);
+  if (json) {
+    try {
+      const v = (JSON.parse(json) as Record<string, unknown>)[key];
+      return Array.isArray(v) ? v : [];
+    } catch {
+      /* fall through to the rows that can still be read */
+    }
+  }
+  const rows = salvageArrayObjects(text, key);
+  if (rows.length === 0) throw new Error(`${what} reply contained no JSON object`);
+  return rows;
 }
 
 /**
@@ -301,10 +329,7 @@ export interface JudgeVerdict {
 
 /** Parse the judge's reply. Unknown or missing ids are simply absent. */
 export function parseJudgeReply(text: string): JudgeVerdict[] {
-  const json = extractJsonObject(text);
-  if (!json) throw new Error("judge reply contained no JSON object");
-  const raw = JSON.parse(json) as Record<string, unknown>;
-  const list = Array.isArray(raw.verdicts) ? raw.verdicts : [];
+  const list = rowsOf(text, "verdicts", "judge");
   const out: JudgeVerdict[] = [];
   for (const v of list) {
     if (typeof v !== "object" || v === null) continue;
@@ -333,10 +358,7 @@ export interface ResolutionResult {
 }
 
 export function parseResolutionReply(text: string): ResolutionResult[] {
-  const json = extractJsonObject(text);
-  if (!json) throw new Error("resolution reply contained no JSON object");
-  const raw = JSON.parse(json) as Record<string, unknown>;
-  const list = Array.isArray(raw.results) ? raw.results : [];
+  const list = rowsOf(text, "results", "resolution");
   const out: ResolutionResult[] = [];
   for (const v of list) {
     if (typeof v !== "object" || v === null) continue;

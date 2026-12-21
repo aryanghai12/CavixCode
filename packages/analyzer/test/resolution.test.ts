@@ -146,3 +146,42 @@ test("the cap is configurable, and the old depth-only signature still works", ()
   // Several call sites and tests pass a bare depth. That has to keep working.
   assert.equal(ix.blastRadius(["src/log.ts#log"], 3).callers.length, 4);
 });
+
+test("calls inside the second symbol of a name belong to that symbol", () => {
+  const ix = new CodeIndex(new HeuristicParser());
+  ix.indexFiles([{ path: "a.ts", content: "class A {\n  run() {\n    one();\n  }\n}\nclass B {\n  run() {\n    two();\n  }\n}\nfunction one() {}\nfunction two() {}\n" }]);
+  assert.deepEqual(ix.callersOf("a.ts#one").map((s) => s.line), [2]);
+  assert.deepEqual(ix.callersOf("a.ts#two").map((s) => s.line), [7]);
+});
+
+test("an import settles which of several same-named functions is called", () => {
+  const ix = new CodeIndex(new HeuristicParser());
+  ix.indexFiles([
+    { path: "sms.ts", content: "export function send() {}\n" },
+    { path: "mail.ts", content: "export function send() {}\n" },
+    { path: "app.ts", content: 'import {\n  send,\n} from "./mail";\nexport function go() {\n  send();\n}\n' },
+  ]);
+  assert.equal(ix.edgeResolutionFor("app.ts#go", "mail.ts#send"), "exact");
+  assert.equal(ix.edgeResolutionFor("app.ts#go", "sms.ts#send"), undefined);
+});
+
+test("the parser reads the shapes people actually write", () => {
+  const p = new HeuristicParser();
+  const ts = p.parse("x.ts", [
+    "export default async function boot() {}",
+    "const pick = (a: number): string => String(a);",
+    "class Svc {",
+    "  async load(id: string): Promise<void> {",
+    "    validateToken(id)",
+    "  }",
+    "}",
+    'import cfg, { a as b } from "./cfg";',
+    'import * as ns from "./ns";',
+    'export { z } from "./z";',
+  ].join("\n"));
+  assert.deepEqual(ts.symbols.map((s) => s.name), ["boot", "pick", "Svc", "load"]);
+  assert.deepEqual(ts.imports.map((i) => i.module), ["./cfg", "./ns", "./z"]);
+  assert.deepEqual(ts.imports[0].names, ["a", "cfg"]);
+  assert.deepEqual(p.parse("x.py", "async def fetch_all():\n  pass\n").symbols.map((s) => s.name), ["fetch_all"]);
+  assert.deepEqual(p.parse("x.go", 'import (\n\tpb "acme/orders"\n)\n').imports.map((i) => i.module), ["acme/orders"]);
+});

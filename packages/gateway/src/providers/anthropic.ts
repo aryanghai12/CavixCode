@@ -1,4 +1,11 @@
 import type { LLMProvider, LLMRequest, LLMResponse, ModelInfo } from "../provider.ts";
+import {
+  claudeAcceptsTemperature,
+  claudeThinksByDefault,
+  DEFAULT_TIMEOUT_MS,
+  THINKING_HEADROOM,
+  truncate,
+} from "./traits.ts";
 
 // AnthropicProvider calls the Claude Messages API directly over fetch (built
 // into Node) — no SDK dependency, consistent with the edge's zero-dep stance and
@@ -21,7 +28,14 @@ interface AnthropicMessageResponse {
   id: string;
   model: string;
   content: Array<{ type: string; text?: string }>;
-  usage: { input_tokens: number; output_tokens: number };
+  usage: {
+    input_tokens: number;
+    output_tokens: number;
+    cache_creation_input_tokens?: number | null;
+    cache_read_input_tokens?: number | null;
+  };
+  stop_reason?: string | null;
+  stop_details?: { category?: string | null } | null;
 }
 
 export class AnthropicProvider implements LLMProvider {
@@ -31,8 +45,8 @@ export class AnthropicProvider implements LLMProvider {
   private readonly fetchImpl: typeof fetch;
 
   constructor(opts: AnthropicOptions = {}) {
-    this.baseUrl = opts.baseUrl ?? DEFAULT_BASE_URL;
-    this.timeoutMs = opts.timeoutMs ?? 120_000;
+    this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/$/, "");
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchImpl = opts.fetchImpl ?? fetch;
   }
 
@@ -56,8 +70,9 @@ export class AnthropicProvider implements LLMProvider {
         },
         body: JSON.stringify({
           model: req.model,
-          max_tokens: req.maxTokens,
-          temperature: req.temperature ?? 0,
+          max_tokens: req.maxTokens + (claudeThinksByDefault(req.model) ? THINKING_HEADROOM : 0),
+          // Omitted, not zeroed, on every model that rejects it. See traits.ts.
+          ...(claudeAcceptsTemperature(req.model) ? { temperature: req.temperature ?? 0 } : {}),
           system: req.system,
           messages: req.messages.map((m) => ({ role: m.role, content: m.content })),
         }),
@@ -76,11 +91,26 @@ export class AnthropicProvider implements LLMProvider {
         .map((b) => b.text as string)
         .join("");
 
+      // A safety classifier declining is HTTP 200 with no usable content. Read
+      // as an ordinary reply it is an empty review, which looks like "nothing
+      // wrong here" on exactly the security-heavy change most likely to trip it.
+      if (data.stop_reason === "refusal") {
+        const why = data.stop_details?.category ? ` (${data.stop_details.category})` : "";
+        throw new Error(`anthropic: the model declined this request${why}`);
+      }
+      if (text === "" && data.stop_reason === "max_tokens") {
+        throw new Error("anthropic: the model used its whole output budget before writing an answer");
+      }
+
       return {
         text,
         model: data.model,
         usage: {
-          inputTokens: data.usage.input_tokens,
+          // `input_tokens` excludes cached tokens; the call still read them.
+          inputTokens:
+            data.usage.input_tokens +
+            (data.usage.cache_creation_input_tokens ?? 0) +
+            (data.usage.cache_read_input_tokens ?? 0),
           outputTokens: data.usage.output_tokens,
         },
         providerRequestId: data.id,
@@ -132,8 +162,4 @@ export async function listAnthropicModels(
     afterId = data.last_id;
   }
   return out;
-}
-
-function truncate(s: string, n: number): string {
-  return s.length > n ? s.slice(0, n) + "…" : s;
 }

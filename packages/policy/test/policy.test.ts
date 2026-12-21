@@ -93,3 +93,13 @@ test("only explicitly enabled rules run", () => {
   const findings = engine().evaluate({ files: [{ path: "routes.js", content: ROUTES_NO_AUTH }] }, config);
   assert.equal(findings.length, 0, "endpoint rule not enabled → no findings");
 });
+
+test("endpoint-auth reads the auth where frameworks put it, and only there", () => {
+  const run = (path: string, content: string) =>
+    new PolicyEngine().evaluate({ files: [{ path, content }] }, { enabled: true, rules: { "endpoint-needs-auth": { enabled: true } } }).length;
+  assert.equal(run("a.py", '@app.route("/x")\n@login_required\ndef x():\n    return 1\n'), 0);
+  assert.equal(run("a.py", '@router.get("/x")\nasync def x(\n    user=Depends(get_current_user),\n):\n    return 1\n'), 0);
+  assert.equal(run("a.py", '@app.route("/authors")\ndef x():\n    return db.all()\n'), 1);
+  assert.equal(run("a.js", 'app.get("/x", limiter, requireAuth, (req, res) => {\n  res.end();\n});\n'), 0);
+  assert.equal(run("a.js", 'app.get("/x", (req, res) => {\n  res.json(post.author);\n});\n'), 1);
+});

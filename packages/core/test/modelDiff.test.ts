@@ -74,3 +74,10 @@ test("numberLines windows a file around a line", () => {
   const content = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n");
   assert.equal(numberLines(content, { center: 10, radius: 1 }), " 9 | line 9\n10 | line 10\n11 | line 11");
 });
+
+test("maxChars bounds even a single enormous file", () => {
+  const body = Array.from({ length: 5000 }, (_, i) => `+line ${i}`).join("\n");
+  const out = renderDiffForModel(`diff --git a/big.ts b/big.ts\n--- /dev/null\n+++ b/big.ts\n@@ -0,0 +1,5000 @@\n${body}\n`, 2000);
+  assert.ok(out.length < 2200, String(out.length));
+  assert.match(out, /omitted for length/);
+});

@@ -31,7 +31,7 @@ function openApiProviders(repo: string, file: RepoFile): ProvidedInterface[] {
   if (!spec.paths || (!spec.openapi && !spec.swagger)) return [];
   const out: ProvidedInterface[] = [];
   for (const [path, item] of Object.entries(spec.paths)) {
-    for (const method of Object.keys(item)) {
+    for (const method of Object.keys(item ?? {})) {
       if (HTTP_METHODS.has(method.toLowerCase())) {
         out.push({ repo, kind: "http", id: httpId(method, path), sourceFile: file.path });
       }
@@ -43,11 +43,14 @@ function openApiProviders(repo: string, file: RepoFile): ProvidedInterface[] {
 function protoProviders(repo: string, file: RepoFile): ProvidedInterface[] {
   const pkg = /^\s*package\s+([\w.]+)\s*;/m.exec(file.content)?.[1];
   const out: ProvidedInterface[] = [];
-  const svcRe = /service\s+(\w+)\s*\{([\s\S]*?)\}/g;
+  const text = file.content.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const svcRe = /\bservice\s+(\w+)\s*\{/g;
   let m: RegExpExecArray | null;
-  while ((m = svcRe.exec(file.content)) !== null) {
+  while ((m = svcRe.exec(text)) !== null) {
     const service = m[1];
-    const body = m[2];
+    // Brace-matched: an rpc may carry an `{ option ... }` block of its own, and
+    // stopping at the first `}` lost every rpc declared after it.
+    const body = blockFrom(text, svcRe.lastIndex);
     const rpcRe = /rpc\s+(\w+)\s*\(/g;
     let r: RegExpExecArray | null;
     while ((r = rpcRe.exec(body)) !== null) {
@@ -61,14 +64,26 @@ function protoProviders(repo: string, file: RepoFile): ProvidedInterface[] {
 function graphqlProviders(repo: string, file: RepoFile): ProvidedInterface[] {
   const out: ProvidedInterface[] = [];
   for (const root of ["Query", "Mutation", "Subscription"]) {
-    const block = new RegExp(`type\\s+${root}\\s*\\{([\\s\\S]*?)\\}`).exec(file.content);
-    if (!block) continue;
-    for (const line of block[1].split("\n")) {
-      const field = /^\s*(\w+)\s*[(:]/.exec(line)?.[1];
-      if (field) out.push({ repo, kind: "graphql", id: `${root}.${field}`, sourceFile: file.path });
+    // Every block, including `extend type Query`, which is how a schema split
+    // across files declares nearly all of its fields.
+    for (const m of file.content.matchAll(new RegExp(`\\btype\\s+${root}\\b[^{]*\\{`, "g"))) {
+      for (const line of blockFrom(file.content, m.index + m[0].length).split("\n")) {
+        const field = /^\s*(\w+)\s*[(:]/.exec(line)?.[1];
+        if (field) out.push({ repo, kind: "graphql", id: `${root}.${field}`, sourceFile: file.path });
+      }
     }
   }
   return out;
+}
+
+/** The text from `start` to the brace that closes the one just before it. */
+function blockFrom(text: string, start: number): string {
+  let depth = 1;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth === 0) return text.slice(start, i);
+  }
+  return text.slice(start);
 }
 
 function packageProviders(repo: string, file: RepoFile): ProvidedInterface[] {

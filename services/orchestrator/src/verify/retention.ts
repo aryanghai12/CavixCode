@@ -46,9 +46,9 @@ export interface RetentionCollectorOptions {
  *
  * Never throws. Every entry point swallows, because this exists to describe what
  * happened and a proof that can fail a review is a proof that costs a customer
- * the thing they actually bought. A check that blows up simply does not appear
- * in the attestation, and an attestation with fewer checks than sandboxes is
- * `partial`, which is the truth.
+ * the thing they actually bought. A check that blows up is recorded as one that
+ * could not be made: leaving it out made the attestation count one sandbox fewer
+ * and read "proven" about a teardown nobody had verified.
  */
 export function makeRetentionCollector(opts: RetentionCollectorOptions = {}): RetentionCollector {
   const checks: PurgeCheck[] = [];
@@ -63,6 +63,7 @@ export function makeRetentionCollector(opts: RetentionCollectorOptions = {}): Re
           backend: sandbox.backend,
           err: (err as Error).message,
         });
+        checks.push({ backend: sandbox.backend, check: "the teardown check itself failed", status: "unverifiable" });
       }
     },
     finish(input) {

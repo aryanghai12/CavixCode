@@ -31,6 +31,13 @@ import {
  */
 const MAX_COMMENT_PAGES = 10;
 
+/** GitHub lists at most 3000 files of a pull request, whatever is asked for. */
+const MAX_FILE_PAGES = 30;
+
+function limitKey(ref: PullRef): string {
+  return `${ref.owner}/${ref.repo}#${ref.number}@${ref.headSha}`;
+}
+
 // RestGitHubClient is the production GitHub transport. It uses fetch (no SDK) and
 // obtains a token per call from a TokenProvider. Two providers ship:
 //   • GitHubAppTokenProvider (appAuth.ts) — the real product path: mints a
@@ -39,6 +46,8 @@ const MAX_COMMENT_PAGES = 10;
 
 export interface TokenProvider {
   token(installationId: number): Promise<string>;
+  /** Who these tokens post as, when the provider can say without an installation. */
+  identity?(): Promise<AuthIdentity>;
 }
 
 export class StaticTokenProvider implements TokenProvider {
@@ -69,6 +78,8 @@ export class RestGitHubClient implements ReviewPlatform {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly userAgent: string;
+  /** Files left out of a diff, keyed by pull request: one client serves them all. */
+  private readonly limits = new Map<string, DiffLimitation[]>();
 
   constructor(opts: RestGitHubOptions) {
     this.tokens = opts.tokens;
@@ -93,15 +104,71 @@ export class RestGitHubClient implements ReviewPlatform {
     const res = await this.fetchImpl(url, {
       headers: await this.headers(ref, "application/vnd.github.diff"),
     });
+    // 406: past 300 files or 20,000 lines GitHub refuses the diff outright. That
+    // is a large pull request, not an unreviewable one, and its files can still
+    // be read one page at a time.
+    if (res.status === 406) return this.diffFromFiles(ref);
     if (!res.ok) {
       throw new Error(`github: fetch diff HTTP ${res.status} ${res.statusText}`);
     }
+    this.limits.delete(limitKey(ref));
     return res.text();
   }
 
-  /** GitHub hands over the whole diff, so nothing is ever left out of it. */
-  diffLimitations(): DiffLimitation[] {
-    return [];
+  private async diffFromFiles(ref: PullRef): Promise<string> {
+    const files = await this.pages<{ filename: string; previous_filename?: string; status?: string; patch?: string; changes?: number }>(
+      ref,
+      `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/files`,
+      MAX_FILE_PAGES,
+    );
+    if (files.length === 0) throw new Error("github: fetch diff HTTP 406 and the file list could not be read either");
+    const out: string[] = [];
+    const left: DiffLimitation[] = [];
+    for (const f of files) {
+      const old = f.previous_filename ?? f.filename;
+      out.push(`diff --git a/${old} b/${f.filename}`);
+      if (f.status === "added") out.push("new file mode 100644");
+      if (f.status === "removed") out.push("deleted file mode 100644");
+      if (old !== f.filename) out.push(`rename from ${old}`, `rename to ${f.filename}`);
+      if (!f.patch) {
+        if ((f.changes ?? 0) > 0) left.push({ path: f.filename, reason: "GitHub considers this file's diff too large and did not send it" });
+        continue;
+      }
+      out.push(`--- ${f.status === "added" ? "/dev/null" : `a/${old}`}`, `+++ ${f.status === "removed" ? "/dev/null" : `b/${f.filename}`}`, f.patch);
+    }
+    this.limits.set(limitKey(ref), left);
+    if (this.limits.size > 500) this.limits.delete(this.limits.keys().next().value!);
+    return `${out.join("\n")}\n`;
+  }
+
+  /** Files GitHub would not send, which only happens on a very large pull request. */
+  diffLimitations(ref: PullRef): DiffLimitation[] {
+    return this.limits.get(limitKey(ref)) ?? [];
+  }
+
+  /** Every row of a paginated list. Stops, with what it has, at the first failure. */
+  private async pages<T>(ref: PullRef, url: string, max = MAX_COMMENT_PAGES): Promise<T[]> {
+    const out: T[] = [];
+    for (let page = 1; page <= max; page++) {
+      const res = await this.fetchImpl(`${url}?per_page=100&page=${page}`, {
+        headers: await this.headers(ref, "application/vnd.github+json"),
+      });
+      if (!res.ok) break;
+      const rows = (await res.json()) as T[];
+      out.push(...rows);
+      if (rows.length < 100) break;
+    }
+    return out;
+  }
+
+  async isAncestor(ref: PullRef, ancestor: string, descendant: string): Promise<boolean> {
+    const url = `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/compare/${encodeURIComponent(ancestor)}...${encodeURIComponent(descendant)}?per_page=1`;
+    const res = await this.fetchImpl(url, { headers: await this.headers(ref, "application/vnd.github+json") });
+    // Gone entirely, which is what a force-push eventually does to a commit.
+    if (res.status === 404) return false;
+    if (!res.ok) throw new Error(`github: compare HTTP ${res.status} ${res.statusText}`);
+    const data = (await res.json()) as { status?: string };
+    return data.status === "ahead" || data.status === "identical";
   }
 
   async getPull(ref: PullRef): Promise<PullMeta> {
@@ -223,13 +290,13 @@ export class RestGitHubClient implements ReviewPlatform {
    * one each time — without it, three retries meant three identical comments.
    */
   async findComment(ref: PullRef, marker: string): Promise<{ id: number; body?: string } | null> {
-    // Newest first: our status comment is almost always among the last few.
-    const url = `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/issues/${ref.number}/comments?per_page=100`;
-    const res = await this.fetchImpl(url, {
-      headers: await this.headers(ref, "application/vnd.github+json"),
-    });
-    if (!res.ok) return null; // best-effort: fall back to posting a new comment
-    const data = (await res.json()) as Array<{ id: number; body?: string }>;
+    // Every page. GitHub lists comments oldest first and ignores a sort on this
+    // endpoint, so on a pull request past a hundred comments the first page never
+    // held ours, and each push added another walkthrough below the last.
+    const data = await this.pages<{ id: number; body?: string }>(
+      ref,
+      `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/issues/${ref.number}/comments`,
+    );
     const found = [...data].reverse().find((c) => (c.body ?? "").includes(marker));
     return found ? { id: found.id, ...(found.body ? { body: found.body } : {}) } : null;
   }
@@ -352,12 +419,11 @@ export class RestGitHubClient implements ReviewPlatform {
   }
 
   async listOwnReviews(ref: PullRef): Promise<OwnReview[]> {
-    const url = `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/reviews?per_page=100`;
-    const res = await this.fetchImpl(url, {
-      headers: await this.headers(ref, "application/vnd.github+json"),
-    });
-    if (!res.ok) return []; // best-effort cleanup: never fail a review over it
-    const data = (await res.json()) as Array<{ id: number; state?: string; body?: string; commit_id?: string }>;
+    // Best-effort: `pages` returns what it could read and never fails a review.
+    const data = await this.pages<{ id: number; state?: string; body?: string; commit_id?: string }>(
+      ref,
+      `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/reviews`,
+    );
     return data
       .filter((r) => (r.body ?? "").includes(REVIEW_MARKER))
       .map((r) => ({
@@ -411,12 +477,10 @@ export class RestGitHubClient implements ReviewPlatform {
   async listReviewCommentIds(ref: PullRef, reviewIds: number[]): Promise<number[]> {
     if (reviewIds.length === 0) return [];
     const mine = new Set(reviewIds);
-    const url = `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/comments?per_page=100`;
-    const res = await this.fetchImpl(url, {
-      headers: await this.headers(ref, "application/vnd.github+json"),
-    });
-    if (!res.ok) return [];
-    const data = (await res.json()) as Array<{ id: number; pull_request_review_id?: number }>;
+    const data = await this.pages<{ id: number; pull_request_review_id?: number }>(
+      ref,
+      `${this.baseUrl}/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/comments`,
+    );
     return data.filter((c) => c.pull_request_review_id !== undefined && mine.has(c.pull_request_review_id)).map((c) => c.id);
   }
 
@@ -572,6 +636,10 @@ export class RestGitHubClient implements ReviewPlatform {
    * profile picture. Worth stating clearly at boot rather than leaving to guesswork.
    */
   async whoAmI(): Promise<AuthIdentity> {
+    // An App has no installation to borrow a token from at boot, so asking /user
+    // always failed and every correctly configured deployment was told at startup
+    // that its GitHub credentials were broken.
+    if (this.tokens.identity) return this.tokens.identity();
     const probe = { owner: "", repo: "", number: 0, headSha: "", installationId: 0 };
     try {
       const res = await this.fetchImpl(`${this.baseUrl}/user`, {

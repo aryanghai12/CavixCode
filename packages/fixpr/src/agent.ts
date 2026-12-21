@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Finding } from "@cavix/core";
 import type { Verifier, VerificationResult } from "@cavix/verifier";
 import type { FixPrTarget, OpenedPr } from "./target.ts";
@@ -89,9 +90,9 @@ function prBody(finding: Finding, v: VerificationResult): string {
     "",
     "<details><summary>Reproduction test</summary>",
     "",
-    "```",
+    fence(v.testCode ?? ""),
     (v.testCode ?? "").trim(),
-    "```",
+    fence(v.testCode ?? ""),
     "</details>",
     "",
     "> ⚠️ **Requires human approval to merge.** Cavix opens this as a draft and never auto-merges.",
@@ -99,10 +100,16 @@ function prBody(finding: Finding, v: VerificationResult): string {
   return lines.join("\n");
 }
 
+/** A fence longer than any run of backticks inside, so the test cannot close it. */
+function fence(code: string): string {
+  const longest = Math.max(2, ...(code.match(/`+/g) ?? []).map((r) => r.length));
+  return "`".repeat(longest + 1);
+}
+
 function slug(f: Finding): string {
-  return `${f.path}-${f.line}-${f.ruleId ?? f.title}`
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 50);
+  const identity = `${f.path}-${f.line}-${f.ruleId ?? f.title}`;
+  const readable = identity.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 42).replace(/^-+|-+$/g, "");
+  // Hashed as well as readable. A path alone can fill the readable part, and
+  // then every fix in that file was pushed to one and the same branch.
+  return `${readable}-${createHash("sha1").update(identity).digest("hex").slice(0, 7)}`;
 }

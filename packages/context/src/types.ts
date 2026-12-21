@@ -40,7 +40,7 @@ export class FakePastDiscussions implements PastDiscussions {
 }
 
 // Compressor abstracts the CHEAP-model summarization of big files / verbose logs
-// into tight briefs. Production wires it to the gateway with Haiku; the fake is
+// into tight briefs. Production wires it to the gateway; the fake is
 // deterministic for tests.
 export interface Compressor {
   compress(text: string, instruction: string): Promise<string>;

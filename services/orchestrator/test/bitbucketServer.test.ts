@@ -154,7 +154,7 @@ test("comments are found through the activity feed, which is the only place they
       ],
     },
   });
-  assert.deepEqual(await bs.findComment(REF, "<!-- cavix:review -->"), { id: 2 });
+  assert.equal((await bs.findComment(REF, "<!-- cavix:review -->"))?.id, 2);
   assert.deepEqual(await bs.listOwnReviews(REF), [{ id: 2, state: "CHANGES_REQUESTED" }]);
   // Only the ANCHORED one is an inline comment; the summary body stays, exactly
   // as a GitHub review body does.

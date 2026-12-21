@@ -193,7 +193,7 @@ export class RestAzureClient implements ReviewPlatform {
    * in a demo and 404s on the private repository a customer actually has.
    */
   private async headers(ref: PullRef): Promise<Record<string, string>> {
-    const pat = await this.tokens.token(this.org(ref));
+    const pat = await this.tokens.token(ref.workspace ?? this.org(ref));
     return {
       authorization: `Basic ${Buffer.from(`:${pat}`).toString("base64")}`,
       accept: "application/json",
@@ -252,10 +252,13 @@ export class RestAzureClient implements ReviewPlatform {
     if (!head) throw new Error(`azure: pull request ${ref.repo}!${ref.number} has no source commit`);
     if (!base) throw new Error(`azure: pull request ${ref.repo}!${ref.number} has no target commit to diff against`);
 
-    const listed = await this.json<{ changes?: AzureChange[]; allChangesIncluded?: boolean }>(
+    // `diffCommonCommit` compares against the point the branch left the target,
+    // which is what a pull request changes. Against the target's TIP, everything
+    // merged there since showed up as this author undoing it.
+    const listed = await this.json<{ changes?: AzureChange[]; allChangesIncluded?: boolean; commonCommit?: string }>(
       ref,
       `${this.gitApi(ref)}/diffs/commits?baseVersion=${encodeURIComponent(base)}&baseVersionType=commit` +
-        `&targetVersion=${encodeURIComponent(head)}&targetVersionType=commit&$top=1000`,
+        `&targetVersion=${encodeURIComponent(head)}&targetVersionType=commit&diffCommonCommit=true&$top=1000`,
     );
     if (!listed) throw new Error(`azure: could not read the changes on ${ref.repo}!${ref.number}`);
 
@@ -279,7 +282,7 @@ export class RestAzureClient implements ReviewPlatform {
       });
     }
 
-    const versions = await this.readVersions(ref, budgeted, base, head, limitations);
+    const versions = await this.readVersions(ref, budgeted, listed.commonCommit || base, head, limitations);
     const built = buildUnifiedDiff(versions);
     limitations.push(...built.unrendered);
 
@@ -389,6 +392,8 @@ export class RestAzureClient implements ReviewPlatform {
     // diff (added in this PR, renamed, deleted) and must never fail a review.
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`azure: fetch file HTTP ${res.status} ${res.statusText}`);
+    // 203 is Azure's sign-in page. Returned as content, it would be reviewed.
+    if (res.status === 203) throw new Error("azure: HTTP 401 (the instance returned a sign-in page; check the access token)");
     return res.text();
   }
 
@@ -488,11 +493,11 @@ export class RestAzureClient implements ReviewPlatform {
    * `updateComment` needs to address the first comment of it, and the workflow
    * only ever round-trips this value back to us.
    */
-  async findComment(ref: PullRef, marker: string): Promise<{ id: number } | null> {
+  async findComment(ref: PullRef, marker: string): Promise<{ id: number; body?: string } | null> {
     const page = await this.listThreads(ref);
     // Newest last on Azure, and our status thread is almost always among them.
     const found = [...page].reverse().find((t) => firstContent(t).includes(marker));
-    return found?.id ? { id: found.id } : null;
+    return found?.id ? { id: found.id, body: firstContent(found) } : null;
   }
 
   async updateComment(ref: PullRef, threadId: number, body: string): Promise<void> {
@@ -504,6 +509,11 @@ export class RestAzureClient implements ReviewPlatform {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ content: body }),
     });
+  }
+
+  /** Delete one of our own threads, addressed the way `findComment` names it. */
+  async deleteComment(ref: PullRef, threadId: number): Promise<void> {
+    await this.deleteReviewComment(ref, threadId);
   }
 
   private async listThreads(ref: PullRef): Promise<AzureThread[]> {

@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  BuiltinRuleScanner,
+  SecretScanner,
+  relativeTo,
   runDeterministic,
   detectLanguages,
   toolsForLanguages,
@@ -121,4 +124,34 @@ test("external tool path: normalizes SARIF + semgrep output via injected spawn",
 test("parsers handle empty/edge output without throwing", () => {
   assert.deepEqual(parseSarif(JSON.stringify({ runs: [] }), "x"), []);
   assert.deepEqual(parseSemgrep(JSON.stringify({})), []);
+});
+
+test("a concatenated shell command is not also reported as SQL", async () => {
+  const run = async (content: string) => (await new BuiltinRuleScanner().run([{ path: "a.js", content }])).map((f) => f.ruleId);
+  assert.deepEqual(await run('exec("rm -rf " + dir)'), ["builtin/command-injection-exec"]);
+  assert.deepEqual(await run('db.query("SELECT * FROM t WHERE id = " + id)'), ["builtin/sql-injection"]);
+});
+
+test("weak hashes are caught the way each language spells them", async () => {
+  const hit = async (path: string, content: string) => (await new BuiltinRuleScanner().run([{ path, content }])).some((f) => f.ruleId === "builtin/weak-hash");
+  assert.ok(await hit("a.js", 'crypto.createHash("md5").update(p)'));
+  assert.ok(await hit("a.go", "h := sha1.New()"));
+  assert.ok(!(await hit("a.js", 'crypto.createHash("sha256")')));
+});
+
+test("a secret is found under the names real configs use", async () => {
+  const ids = async (content: string) => (await new SecretScanner().run([{ path: "src/config.ts", content }])).map((f) => f.ruleId);
+  const v = "zQ8" + "vK2mPx7LwRt4Yb9";
+  assert.deepEqual(await ids(`DB_PASSWORD = "${v}"`), ["secret/generic-api-key"]);
+  assert.deepEqual(await ids(`{"password": "${v}"}`), ["secret/generic-api-key"]);
+  assert.deepEqual(await ids(`clientSecret: "${v}"`), ["secret/generic-api-key"]);
+  assert.deepEqual(await ids('secret: "https://vault.internal/v1/kv9/Data"'), []);
+  assert.deepEqual(await ids("-----BEGIN PGP PRIVATE KEY" + " BLOCK-----"), ["secret/private-key"]);
+});
+
+test("tool paths are matched to the diff, however the tool spells them", () => {
+  assert.equal(relativeTo("/tmp/ws", "/tmp/ws/src/a.ts"), "src/a.ts");
+  assert.equal(relativeTo("/tmp/ws", "file:///tmp/ws/src/a%20b.ts"), "src/a b.ts");
+  assert.equal(relativeTo("C:\\ws", "file:///C:/ws/src/a.ts"), "src/a.ts");
+  assert.equal(relativeTo("/tmp/ws", "./src/a.ts"), "src/a.ts");
 });

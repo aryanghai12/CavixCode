@@ -1,5 +1,6 @@
 import type { LLMProvider, LLMRequest, LLMResponse, ModelInfo } from "../provider.ts";
 import { listOpenAICompatibleModels } from "./openai.ts";
+import { DEFAULT_TIMEOUT_MS } from "./traits.ts";
 
 // SelfHostedProvider speaks the OpenAI-compatible Chat Completions API that local
 // model servers (vLLM, Ollama, llama.cpp, TGI) expose. In air-gapped mode the
@@ -31,7 +32,7 @@ export class SelfHostedProvider implements LLMProvider {
   constructor(opts: SelfHostedOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/$/, "");
     this.fetchImpl = opts.fetchImpl ?? fetch;
-    this.timeoutMs = opts.timeoutMs ?? 120_000;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
   /** Local servers (vLLM, Ollama, TGI) expose the OpenAI-compatible listing. */

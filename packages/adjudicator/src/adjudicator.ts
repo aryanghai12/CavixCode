@@ -155,13 +155,18 @@ function clusterFindings(findings: Finding[], tol: number): Finding[][] {
  * Sharing a category and a neighbourhood is not enough: an off-by-one and a
  * null dereference on the same line are both "correctness" and are two bugs.
  * Merging them deleted one. So:
- *   - one reviewer's two findings are never merged (it reported two things);
+ *   - one reviewer's two findings are never merged (it reported two things),
+ *     and neither are one scanner's findings on two different lines;
  *   - a shared rule id is the same finding;
  *   - otherwise the titles, or the bodies, have to actually overlap.
  */
 function topicallySimilar(a: Finding, b: Finding): boolean {
   const who = (f: Finding) => f.agent ?? f.source;
   if (who(a) === who(b) && a.source === "llm" && b.source === "llm") return false;
+  // A scanner reporting its own rule at two lines found two things. Leaked keys
+  // sit on adjacent lines of a config, and merging them told the team to rotate
+  // one of the two.
+  if (who(a) === who(b) && DETERMINISTIC.has(a.source) && a.line !== b.line) return false;
   if (a.ruleId && b.ruleId) return a.ruleId === b.ruleId;
   // The same replacement for the same lines is the same fix, so the same
   // defect, however differently two reviewers named and filed it. Three

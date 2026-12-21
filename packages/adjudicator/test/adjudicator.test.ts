@@ -198,3 +198,11 @@ test("two different bugs on the same line stay two findings", () => {
   ]);
   assert.equal(out.findings.length, 2);
 });
+
+test("two leaked keys on adjacent lines stay two findings", () => {
+  const key = (line: number): Finding => ({
+    path: "config.ts", line, severity: "high", category: "security", title: "AWS access key id committed", body: "Rotate it.",
+    source: "secret", ruleId: "secret/aws-access-key-id", confidence: 0.95,
+  });
+  assert.deepEqual(adjudicate([key(3), key(4)]).findings.map((f) => f.line).sort(), [3, 4]);
+});

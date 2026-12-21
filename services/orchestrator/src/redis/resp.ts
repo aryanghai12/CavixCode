@@ -12,6 +12,11 @@ export type RespValue = string | number | null | RespValue[];
 
 export interface RespConnectOptions {
   timeoutMs?: number;
+  /**
+   * How long one reply may take, blocking reads included, before the connection
+   * is treated as dead. Default 60s, far above the 5s the bridge blocks for.
+   */
+  replyTimeoutMs?: number;
   /** ACL username (Redis 6+). Omit for the legacy/default user. */
   username?: string;
   /** AUTH password. Sent immediately after connect, before any other command. */
@@ -29,8 +34,14 @@ export class RespClient {
   private buffer: Buffer = Buffer.alloc(0);
   private pending: Array<{ resolve: (v: RespValue) => void; reject: (e: Error) => void }> = [];
 
-  private constructor(socket: net.Socket) {
+  private readonly replyTimeoutMs: number;
+
+  private constructor(socket: net.Socket, replyTimeoutMs: number) {
     this.socket = socket;
+    this.replyTimeoutMs = replyTimeoutMs;
+    // A connection a firewall dropped without a word looks open from here for
+    // ever. Keepalive notices eventually, and the reply timer below notices soon.
+    this.socket.setKeepAlive(true, 30_000);
     this.socket.on("data", (chunk: Buffer) => {
       this.buffer = Buffer.concat([this.buffer, chunk]);
       this.drain();
@@ -40,7 +51,7 @@ export class RespClient {
   }
 
   static connect(host: string, port: number, opts: RespConnectOptions = {}): Promise<RespClient> {
-    const { timeoutMs = 5000, username, password, tls: useTls, servername } = opts;
+    const { timeoutMs = 5000, replyTimeoutMs = 60_000, username, password, tls: useTls, servername } = opts;
     return new Promise((resolve, reject) => {
       const socket: net.Socket = useTls
         ? tls.connect({ host, port, servername: servername ?? host })
@@ -55,7 +66,7 @@ export class RespClient {
       socket.once(readyEvent, async () => {
         socket.setTimeout(0);
         socket.removeListener("error", onError);
-        const client = new RespClient(socket);
+        const client = new RespClient(socket, replyTimeoutMs);
         // Authenticate first if a password was supplied (managed Redis requires it).
         if (password) {
           try {
@@ -80,7 +91,23 @@ export class RespClient {
       out.push(Buffer.from("\r\n"));
     }
     return new Promise<RespValue>((resolve, reject) => {
-      this.pending.push({ resolve, reject });
+      if (this.socket.destroyed) return reject(new Error("redis connection closed"));
+      const timer = setTimeout(() => {
+        // Replies come back in order, so one that never arrives poisons every
+        // one after it. Drop the connection; the caller reconnects.
+        this.socket.destroy(new Error(`redis reply timeout after ${this.replyTimeoutMs}ms`));
+      }, this.replyTimeoutMs);
+      timer.unref?.();
+      this.pending.push({
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
       this.socket.write(Buffer.concat(out));
     });
   }

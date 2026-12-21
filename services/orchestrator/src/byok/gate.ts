@@ -8,6 +8,7 @@
 // the GitHub login silently found nothing and every review died with an empty key.
 
 import type { GateDecision } from "../workflow/reviewWorkflow.ts";
+import { CONTROL_PLANE_TIMEOUT_MS, timedFetch } from "../http.ts";
 
 export interface RepoGateOptions {
   url: string;
@@ -32,7 +33,7 @@ export function makeRepoGate(opts: RepoGateOptions): RepoGate {
   const onError = opts.failOpen ?? false;
   const attempts = Math.max(1, opts.attempts ?? 3);
   const delayMs = opts.retryDelayMs ?? 2000;
-  const doFetch = opts.fetchImpl ?? fetch;
+  const doFetch = timedFetch(opts.fetchImpl ?? fetch, CONTROL_PLANE_TIMEOUT_MS);
   const doSleep = opts.sleepImpl ?? sleep;
 
   return async (fullName: string, pr?: number): Promise<GateDecision> => {

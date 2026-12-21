@@ -23,8 +23,8 @@ const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
 
 const ROLE_RANK: Record<Role, number> = { owner: 4, admin: 3, reviewer: 2, member: 1 };
 
-export function can(role: Role, permission: Permission): boolean {
-  return ROLE_PERMISSIONS[role]?.includes(permission) ?? false;
+export function can(role: Role | null, permission: Permission): boolean {
+  return role !== null && (ROLE_PERMISSIONS[role]?.includes(permission) ?? false);
 }
 
 /** The highest-privilege role among a user's assigned roles. */
@@ -32,6 +32,6 @@ export function effectiveRole(roles: Role[]): Role {
   return roles.reduce<Role>((best, r) => (ROLE_RANK[r] > ROLE_RANK[best] ? r : best), "member");
 }
 
-export function requirePermission(role: Role, permission: Permission): void {
-  if (!can(role, permission)) throw new Error(`forbidden: role "${role}" lacks "${permission}"`);
+export function requirePermission(role: Role | null, permission: Permission): void {
+  if (!can(role, permission)) throw new Error(`forbidden: role "${role ?? "none"}" lacks "${permission}"`);
 }

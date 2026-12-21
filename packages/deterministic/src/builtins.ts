@@ -31,7 +31,9 @@ function langOf(path: string): Lang | "unknown" {
 
 const RULES: LineRule[] = [
   { id: "sql-injection", title: "SQL built by string concatenation", category: "security", severity: "critical", langs: ["js", "py"],
-    re: /(?:query|execute|exec|prepare|raw)\s*\([^)]*["'`][^)]*\+\s*\w/, confidence: 0.85,
+    // The string has to look like SQL. Without that, `exec("rm " + dir)` was a
+    // critical "SQL built by concatenation", on top of the right finding.
+    re: /(?:query|execute|exec|prepare|raw)\w*\s*\([^)]*["'`][^)]*\b(?:select|insert|update|delete|drop|create|alter|from|where|values|into|set|order\s+by|and|or)\b[^)]*["'`]\s*\+\s*\w/i, confidence: 0.85,
     body: "A SQL string is built by concatenating a variable. Use parameterized queries / prepared statements." },
   { id: "command-injection-os-system", title: "Shell command built from concatenation", category: "security", severity: "critical", langs: ["py"],
     re: /os\.system\s*\([^)]*\+/, confidence: 0.85,
@@ -46,7 +48,9 @@ const RULES: LineRule[] = [
     re: /(?<![.\w])eval\s*\(/, confidence: 0.6,
     body: "eval executes arbitrary code. Avoid it; parse/validate input explicitly." },
   { id: "weak-hash", title: "Weak hash (MD5/SHA1)", category: "security", severity: "high", langs: ["js", "py", "go"],
-    re: /\b(?:hashlib\.)?(?:md5|sha1)\s*\(/i, confidence: 0.7,
+    // Three spellings: `md5(x)`, Go's `md5.New()` / `sha1.Sum(b)`, and Node's
+    // `createHash("md5")`, which is the only one JavaScript code actually uses.
+    re: /\b(?:hashlib\.)?(?:md5|sha1)\s*\(|\b(?:md5|sha1)\.(?:New|Sum)\w*\s*\(|\b(?:createHash|hashlib\.new|createHmac)\s*\(\s*["'`](?:md5|sha-?1)["'`]/i, confidence: 0.7,
     body: "MD5/SHA1 are unsuitable for passwords or integrity. Use bcrypt/scrypt/argon2 for passwords, SHA-256+ otherwise." },
   { id: "dom-xss-innerhtml", title: "Unsanitized innerHTML assignment", category: "security", severity: "high", langs: ["js"],
     re: /\.innerHTML\s*=\s*[^;]*\+/, confidence: 0.75,
@@ -64,7 +68,7 @@ const RULES: LineRule[] = [
     re: /rejectUnauthorized\s*:\s*false/, confidence: 0.8,
     body: "rejectUnauthorized:false disables certificate validation." },
   { id: "yaml-load-unsafe", title: "Unsafe yaml.load", category: "security", severity: "high", langs: ["py"],
-    re: /yaml\.load\s*\((?![^)]*Loader\s*=\s*yaml\.SafeLoader)/, confidence: 0.7,
+    re: /yaml\.load\s*\((?![^)]*\bC?SafeLoader\b)/, confidence: 0.7,
     body: "yaml.load without SafeLoader can execute arbitrary objects. Use yaml.safe_load." },
   { id: "pickle-load", title: "Unsafe pickle deserialization", category: "security", severity: "high", langs: ["py"],
     re: /pickle\.loads?\s*\(/, confidence: 0.6,

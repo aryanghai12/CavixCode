@@ -48,11 +48,21 @@ export interface IndexResult {
   sourceFiles: number;
 }
 
-export type GraphIndexer = (ref: PullRef, org: string) => Promise<IndexResult | null>;
+/**
+ * `ref.headSha` is the commit to index, and it should be one on the TARGET
+ * branch: the graph describes what the organisation has, and a pull request that
+ * deletes an endpoint has not deleted it from anybody yet.
+ */
+export type GraphIndexer = (ref: PullRef, org: string, client?: ReviewPlatform) => Promise<IndexResult | null>;
 
 export interface GraphStore {
   /** The workspace's graph, plus when each repo was last indexed. */
-  load(org: string): Promise<{ graph: unknown; indexedAt: Record<string, string> }>;
+  load(org: string): Promise<{
+    graph: unknown;
+    indexedAt: Record<string, string>;
+    /** The store could not be read. Empty here does NOT mean nothing is stored. */
+    unavailable?: boolean;
+  }>;
   save(org: string, repo: string, graph: unknown): Promise<void>;
 }
 
@@ -87,9 +97,13 @@ export function selectFiles(paths: string[]): { contracts: string[]; sources: st
 export function makeGraphIndexer(opts: IndexerOptions): GraphIndexer {
   const staleMs = opts.staleMs ?? DEFAULT_STALE_MS;
 
-  return async (ref: PullRef, org: string): Promise<IndexResult | null> => {
+  return async (ref: PullRef, org: string, client?: ReviewPlatform): Promise<IndexResult | null> => {
+    const host = client ?? opts.github;
     const repo = `${ref.owner}/${ref.repo}`;
     const stored = await opts.store.load(org);
+    // Writing back on top of a read that failed would replace the workspace's
+    // whole graph with this one repository.
+    if (stored.unavailable) return null;
 
     const last = stored.indexedAt[repo];
     if (last && Date.now() - Date.parse(last) < staleMs) {
@@ -97,7 +111,7 @@ export function makeGraphIndexer(opts: IndexerOptions): GraphIndexer {
       return null;
     }
 
-    const tree = await opts.github.listTree(ref);
+    const tree = await host.listTree(ref);
     if (tree.length === 0) {
       opts.logger?.info("could not list the repository tree, leaving the graph as it was", { repo });
       return null;
@@ -107,7 +121,7 @@ export function makeGraphIndexer(opts: IndexerOptions): GraphIndexer {
     const files: RepoFile[] = [];
     for (const path of [...contracts, ...sources]) {
       try {
-        const content = await opts.github.fetchFile(ref, path);
+        const content = await host.fetchFile(ref, path);
         if (content !== null) files.push({ path, content });
       } catch {
         // One unreadable file must not cost the rest of the map.

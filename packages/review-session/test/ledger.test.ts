@@ -765,3 +765,28 @@ test("the exhausted message never claims the verdict was cleared", () => {
     assert.match(msg, /keeps the result of the last review/);
   }
 });
+
+test("a dismissed finding stays dismissed until its code changes", () => {
+  const diffOf = (body: string) => `diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-x\n+${body}\n`;
+  const f = { path: "a.ts", line: 1, severity: "high", category: "correctness", title: "Bad thing", body: "", source: "llm", confidence: 0.9 } as Finding;
+  const first = reconcile({ prior: EMPTY_LEDGER, findings: [f], diff: diffOf("one"), headSha: "s1" });
+  const dismissed = dismissAll(first.ledger);
+
+  const same = reconcile({ prior: dismissed, findings: [f], diff: diffOf("one"), headSha: "s2" });
+  assert.equal(same.muted.length, 1);
+  assert.equal(same.fresh.length, 0);
+  assert.equal(openEntries(same.ledger).length, 0);
+
+  const changed = reconcile({ prior: same.ledger, findings: [f], diff: diffOf("two"), headSha: "s3" });
+  assert.equal(changed.fresh.length, 1, "new code is a new question");
+
+  const policy = { ...f, immutable: true, source: "policy" as const };
+  assert.equal(reconcile({ prior: dismissed, findings: [policy], diff: diffOf("one"), headSha: "s2" }).muted.length, 0);
+});
+
+test("a target branch that moved is not a rebase when the head is a descendant", () => {
+  const base = { prior: { entries: [], reviewsUsed: 1 }, findings: [], diff: "", headSha: "h2", baseSha: "b2", priorBaseSha: "b1" };
+  assert.equal(reconcile(base).historyRewritten, true, "unknown history falls back to the base");
+  assert.equal(reconcile({ ...base, linearHistory: true }).historyRewritten, false);
+  assert.equal(reconcile({ ...base, linearHistory: false }).historyRewritten, true);
+});

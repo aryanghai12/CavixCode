@@ -10,7 +10,7 @@ const passVerifier = () => new Verifier({ sandbox: new FakeSandboxBackend((_c, a
 const failVerifier = () => new Verifier({ sandbox: new FakeSandboxBackend((_c, a) => ({ code: a.includes("--test") ? 1 : 0 })), testGen: equivGen });
 
 function strcpyTarget(repo: string, path: string): MigrationTarget {
-  const content = `#include <string.h>\nvoid f(char* d, char* s) { strcpy(d, s); }\n`;
+  const content = `#include <string.h>\nvoid f(char* s) { char d[8]; strcpy(d, s); }\n`;
   const finding: Finding = { path, line: 2, severity: "high", category: "security", title: "unsafe strcpy", body: "", source: "sast", confidence: 0.85, ruleId: "cpp/unsafe-string" };
   return { repo, file: { path, content }, finding };
 }
@@ -45,4 +45,12 @@ test("batch: a migration that fails verification is EXCLUDED, not applied", asyn
   assert.equal(res.results[0].verified, false);
   assert.equal(res.results[0].newContent, undefined, "no content applied for an unverified migration");
   assert.match(res.results[0].reason, /excluded/);
+});
+
+test("batch: two fixes to one file end up in one version of it", async () => {
+  const content = "char a[8];\nvoid f(char* s) {\n  strcpy(a, s);\n  use(a);\n  strcpy(a, s);\n}\n";
+  const t = (line: number): MigrationTarget => ({ ...strcpyTarget("core", "a.c"), file: { path: "a.c", content }, finding: { ...strcpyTarget("core", "a.c").finding, line } });
+  const res = await runBatchModernization([t(5), t(3)], { verifier: passVerifier() });
+  assert.equal(res.results[0].newContent!.split("\n")[2], "  strcpy(a, s);", "line 5 was reported, so line 5 is rewritten");
+  assert.doesNotMatch(res.results[1].newContent!, /strcpy/);
 });

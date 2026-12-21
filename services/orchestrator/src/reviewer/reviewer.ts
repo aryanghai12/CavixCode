@@ -35,6 +35,8 @@ export interface ReviewInput {
   files?: string;
   /** Still-open earlier findings, one per line, so they are not re-raised. */
   priorFindings?: string;
+  /** The team's own written rules that cover the changed files. */
+  rules?: string;
 }
 
 export interface AskInput {
@@ -61,6 +63,8 @@ export interface JudgeInput {
   /** Head content of a file, or null when it cannot be read. */
   fileContent: (path: string) => string | null;
   model?: string;
+  /** The same rules the reviewers were given. */
+  rules?: string;
 }
 
 export interface JudgeOutcome {
@@ -127,6 +131,7 @@ export class Reviewer {
             ...(input.description ? { description: input.description } : {}),
             ...(input.files ? { files: input.files } : {}),
             ...(input.priorFindings ? { priorFindings: input.priorFindings } : {}),
+            ...(input.rules ? { rules: input.rules } : {}),
           }),
         },
       ],
@@ -239,7 +244,7 @@ export class Reviewer {
         try {
           const { response, cost } = await this.gateway.complete(input.org, {
             system: JUDGE_SYSTEM_PROMPT,
-            messages: [{ role: "user", content: buildJudgeMessage(input.title, numberedDiff, cands) }],
+            messages: [{ role: "user", content: buildJudgeMessage(input.title, numberedDiff, cands, input.rules) }],
             ...(input.model ? { model: input.model } : {}),
             maxTokens: 4000,
             temperature: 0,
@@ -338,7 +343,9 @@ export class Reviewer {
     const { response, cost } = await this.gateway.complete(input.org, {
       system: ASK_SYSTEM_PROMPT + toneRule(input.tone),
       messages: [
-        { role: "user", content: buildAskMessage({ title: input.title, diff: input.diff, question: input.question }) },
+        // Numbered and bounded like a review's, so an answer can cite a line and a
+        // huge pull request does not make the question unanswerable.
+        { role: "user", content: buildAskMessage({ title: input.title, diff: renderDiffForModel(input.diff), question: input.question }) },
       ],
       model: input.model,
       maxTokens: Math.min(this.maxTokens, 4096),

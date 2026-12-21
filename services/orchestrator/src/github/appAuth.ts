@@ -1,6 +1,7 @@
 import { timedFetch } from "../http.ts";
 import { createSign } from "node:crypto";
 import type { TokenProvider } from "./rest.ts";
+import type { AuthIdentity } from "./client.ts";
 
 // GitHub App authentication. A GitHub App cannot call the API with a static
 // secret: it signs a short-lived RS256 JWT with its private key, then exchanges
@@ -199,6 +200,25 @@ export class GitHubAppTokenProvider implements TokenProvider {
     const mint = this.mint(installationId).finally(() => this.inflight.delete(installationId));
     this.inflight.set(installationId, mint);
     return mint;
+  }
+
+  /** The App itself, asked with its own signature. Proves id and key belong together. */
+  async identity(): Promise<AuthIdentity> {
+    if (this.configError) throw new Error(this.configError);
+    const res = await this.fetchImpl(`${this.baseUrl}/app`, {
+      headers: {
+        authorization: `Bearer ${createAppJwt(this.appId, this.privateKey)}`,
+        accept: "application/vnd.github+json",
+        "user-agent": this.userAgent,
+        "x-github-api-version": "2022-11-28",
+      },
+    });
+    if (res.status === 401) {
+      throw new Error("github app: GitHub rejected the App's signature (check that CAVIX_APP_ID and CAVIX_APP_PRIVATE_KEY come from the SAME GitHub App)");
+    }
+    if (!res.ok) return { kind: "unknown", login: "" };
+    const app = (await res.json()) as { slug?: string };
+    return app.slug ? { kind: "app", login: `${app.slug}[bot]` } : { kind: "unknown", login: "" };
   }
 
   private async mint(installationId: number): Promise<string> {

@@ -141,3 +141,8 @@ test("an auth mention on the declaring line is recorded as a hint, and only a hi
   assert.equal(byRoute["/admin/keys"], true);
   assert.equal(byRoute["/public/status"], false);
 });
+
+test("calling an endpoint is not declaring one", () => {
+  const p = new HeuristicParser().parse("ui.ts", 'const r = await axios.get("/api/users");\napp.get("/api/users", list);\n');
+  assert.deepEqual((p.routes ?? []).map((r) => r.line), [2]);
+});

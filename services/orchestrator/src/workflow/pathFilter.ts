@@ -86,15 +86,10 @@ function splitByFile(diff: string): string[] {
 }
 
 /**
- * The new-tree path of one diff chunk.
- *
- * Prefers the `+++ b/...` line, which is what every consumer downstream uses.
- * Falls back to the `diff --git a/x b/y` header for a pure deletion, where the
- * new side is /dev/null and the old path is the only name the file has.
+ * The path of one diff chunk, read by the same parser everything downstream
+ * uses. A second, simpler reading here disagreed with it on renames and on names
+ * with spaces, and an excluded file it could not name was sent to the model.
  */
 function pathOf(chunk: string): string {
-  const plus = /^\+\+\+ (?:b\/)?(.+)$/m.exec(chunk);
-  if (plus && plus[1].trim() !== "/dev/null") return plus[1].trim().split("\t")[0];
-  const header = /^diff --git a\/(\S+) b\/(\S+)/m.exec(chunk);
-  return header ? header[2] : "";
+  return parseUnifiedDiff(chunk)[0]?.path ?? "";
 }

@@ -69,7 +69,8 @@ test("google: maps the assistant role to 'model' and lifts system out as systemI
   // Gemini rejects role "assistant" and has no system message type.
   assert.deepEqual(b.contents.map((c: any) => c.role), ["user", "model"]);
   assert.equal(b.systemInstruction.parts[0].text, "You are a reviewer.");
-  assert.equal(b.generationConfig.maxOutputTokens, 128);
+  // 128 for the answer, plus room for the thinking Gemini 2.5 bills to the same budget.
+  assert.equal(b.generationConfig.maxOutputTokens, 128 + 16_000);
   assert.ok(!("system" in b), "system must not be sent as a top-level field");
 });
 
@@ -157,7 +158,9 @@ test("openai: sends max_completion_tokens for gpt-5 and max_tokens for gpt-4o", 
   await p.complete({ model: "gpt-5", messages: [{ role: "user", content: "x" }], maxTokens: 16 }, "k");
   await p.complete({ model: "gpt-4o", messages: [{ role: "user", content: "x" }], maxTokens: 16 }, "k");
 
-  assert.equal(calls[0].body.max_completion_tokens, 16);
+  assert.equal(calls[0].body.max_completion_tokens, 16 + 16_000, "reasoning shares the output budget");
+  assert.ok(!("temperature" in calls[0].body), "gpt-5 answers an explicit temperature with a 400");
+  assert.equal(calls[1].body.temperature, 0);
   assert.ok(!("max_tokens" in calls[0].body));
   assert.equal(calls[1].body.max_tokens, 16);
   assert.ok(!("max_completion_tokens" in calls[1].body));

@@ -16,3 +16,10 @@ export function timedFetch(impl: typeof fetch, ms = HOST_TIMEOUT_MS): typeof fet
   return ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
     impl(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(ms) })) as typeof fetch;
 }
+
+/**
+ * The same, for a call to Cavix's own control-plane. Longer, because a free host
+ * that has gone to sleep takes the better part of a minute to answer its first
+ * request, and the answer is worth having.
+ */
+export const CONTROL_PLANE_TIMEOUT_MS = 60_000;

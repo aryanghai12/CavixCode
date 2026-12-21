@@ -68,7 +68,10 @@ export function createGuardedFetch(policy: EgressPolicy, fetchImpl: typeof fetch
     // will inspect the Location itself, and one check per hop is this function's
     // only job either way.
     const manual = init?.redirect === "manual" || init?.redirect === "error";
-    let request: Parameters<typeof fetch>[1] = manual ? init : { ...init, redirect: "manual" };
+    // A `Request` object carries its own method, headers and body. Passing only
+    // its URL on would turn a guarded POST into a silent, empty GET.
+    const carried = input instanceof Request ? await fromRequest(input) : {};
+    let request: Parameters<typeof fetch>[1] = { ...carried, ...init, ...(manual ? {} : { redirect: "manual" as const }) };
 
     for (let hop = 0; ; hop++) {
       if (!hostAllowed(url.hostname, policy)) throw new EgressBlockedError(url.hostname);
@@ -80,11 +83,30 @@ export function createGuardedFetch(policy: EgressPolicy, fetchImpl: typeof fetch
       if (!location) return res;
       if (hop >= MAX_REDIRECTS) throw new Error(`egress: more than ${MAX_REDIRECTS} redirects from ${start}`);
 
-      url = new URL(location, url);
+      const next = new URL(location, url);
       request = nextHop(request, res.status);
+      // Another allowlisted host is still another host. The runtime drops
+      // credentials when a redirect changes origin, and following hops by hand
+      // must not quietly undo that: the model's key is not the vector store's.
+      if (next.origin !== url.origin) request = withoutCredentials(request);
+      url = next;
     }
   }) as typeof fetch;
   return guarded;
+}
+
+async function fromRequest(req: Request): Promise<NonNullable<Parameters<typeof fetch>[1]>> {
+  const body = req.body ? await req.clone().arrayBuffer() : undefined;
+  return { method: req.method, headers: req.headers, signal: req.signal, ...(body ? { body } : {}) };
+}
+
+const CREDENTIAL_HEADERS = ["authorization", "cookie", "proxy-authorization", "x-api-key", "x-goog-api-key", "api-key"];
+
+function withoutCredentials(request: Parameters<typeof fetch>[1]): Parameters<typeof fetch>[1] {
+  if (!request?.headers) return request;
+  const headers = new Headers(request.headers);
+  for (const h of CREDENTIAL_HEADERS) headers.delete(h);
+  return { ...request, headers };
 }
 
 function isRedirect(status: number): boolean {

@@ -3,6 +3,8 @@
 // which models the org's key can actually call, so the failure comment on the
 // pull request can name real, working alternatives.
 
+import { CONTROL_PLANE_TIMEOUT_MS, timedFetch } from "../http.ts";
+
 export interface ModelSuggesterOptions {
   url: string;
   token: string;
@@ -15,7 +17,7 @@ export type ModelSuggester = (org: string) => Promise<string[]>;
 
 export function makeModelSuggester(opts: ModelSuggesterOptions): ModelSuggester {
   const base = opts.url.replace(/\/$/, "");
-  const doFetch = opts.fetchImpl ?? fetch;
+  const doFetch = timedFetch(opts.fetchImpl ?? fetch, CONTROL_PLANE_TIMEOUT_MS);
   return async (org: string): Promise<string[]> => {
     try {
       const res = await doFetch(`${base}/api/internal/orgs/${encodeURIComponent(org)}/models`, {
@@ -103,7 +105,7 @@ export function rankModels(current: string, available: string[]): string[] {
 /** Persist an auto-selected model so the next review, and the dashboard, agree. */
 export function makeModelSaver(opts: ModelSuggesterOptions): (org: string, model: string) => Promise<boolean> {
   const base = opts.url.replace(/\/$/, "");
-  const doFetch = opts.fetchImpl ?? fetch;
+  const doFetch = timedFetch(opts.fetchImpl ?? fetch, CONTROL_PLANE_TIMEOUT_MS);
   return async (org, model) => {
     try {
       const res = await doFetch(`${base}/api/internal/orgs/${encodeURIComponent(org)}/model`, {

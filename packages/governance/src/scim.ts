@@ -53,6 +53,11 @@ export class IdentityStore {
       emails: input.emails ?? [],
       groups: input.groups ?? (existingId ? this.users.get(existingId)!.groups : []),
     };
+    // A renamed user must stop answering to the old name, or that name still
+    // resolves to an account it no longer belongs to.
+    const previous = existingId ? this.users.get(existingId) : undefined;
+    if (previous && previous.userName !== user.userName) this.byUserName.delete(previous.userName);
+    if (previous?.externalId && previous.externalId !== user.externalId) this.byExternalId.delete(previous.externalId);
     this.users.set(user.id, user);
     this.byUserName.set(user.userName, user.id);
     if (user.externalId) this.byExternalId.set(user.externalId, user.id);
@@ -90,12 +95,19 @@ export class IdentityStore {
   rolesFor(userId: string): Role[] {
     const u = this.users.get(userId);
     if (!u || !u.active) return [];
-    const roles = u.groups.map((g) => this.groupRoleMap[g]).filter((r): r is Role => !!r);
+    const roles = u.groups.map((g) => (Object.hasOwn(this.groupRoleMap, g) ? this.groupRoleMap[g] : undefined)).filter((r): r is Role => !!r);
     return roles.length ? roles : ["member"];
   }
 
-  /** The single effective role (highest privilege) for access decisions. */
-  effectiveRoleFor(userId: string): Role {
-    return effectiveRole(this.rolesFor(userId));
+  /**
+   * The single effective role (highest privilege) for access decisions, or null
+   * for somebody with no access at all.
+   *
+   * Null and not "member": the lowest role can still read reviews, so answering
+   * it for a deactivated user gave an offboarded employee access back.
+   */
+  effectiveRoleFor(userId: string): Role | null {
+    const roles = this.rolesFor(userId);
+    return roles.length > 0 ? effectiveRole(roles) : null;
   }
 }

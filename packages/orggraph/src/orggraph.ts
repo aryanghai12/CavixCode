@@ -74,10 +74,19 @@ export class OrgGraph {
 
   /** Walk consumer edges for a set of changed interface ids. */
   impactedBy(changedInterfaceIds: string[]): ImpactEdge[] {
+    const ids = new Set(changedInterfaceIds);
+    return this.edgesFor(this.providers.filter((p) => ids.has(p.id)));
+  }
+
+  private edgesFor(changed: ProvidedInterface[]): ImpactEdge[] {
     const edges: ImpactEdge[] = [];
-    for (const id of changedInterfaceIds) {
-      const iface = this.providers.find((p) => p.id === id);
-      if (!iface) continue;
+    const done = new Set<string>();
+    for (const iface of changed) {
+      // One interface can be declared in two files of a repo (a spec and its
+      // generated copy). It is still one interface, with one set of callers.
+      const key = `${iface.repo}\u0000${iface.id}`;
+      if (done.has(key)) continue;
+      done.add(key);
       for (const [repo, refs] of this.consumerRefs) {
         if (repo === iface.repo) continue; // same-repo callers are Stage 4's job
         const matching = refs.filter((r) => matches(r, iface));
@@ -95,17 +104,31 @@ export class OrgGraph {
    * consumers. This is the "PR changes a public interface" entry point.
    */
   impactFromContractDiff(repo: string, diff: string): ImpactEdge[] {
-    const changed = this.changedInterfaceIds(repo, diff);
-    return this.impactedBy(changed);
+    // The interfaces THIS repo declares, passed on as they are. Going back
+    // through their ids found whichever repo happened to declare that id first,
+    // and `GET /health` is declared by all of them.
+    return this.edgesFor(this.changedInterfaces(repo, diff));
   }
 
-  private changedInterfaceIds(repo: string, diff: string): string[] {
-    const files = parseUnifiedDiff(diff);
-    const changedPaths = new Set<string>();
-    const changedRpcs = new Set<string>();
-    const changedFields = new Set<string>();
+  private changedInterfaces(repo: string, diff: string): ProvidedInterface[] {
+    const mine = this.providersOf(repo);
+    const contracts = new Set(mine.map((p) => p.sourceFile));
+    const out = new Set<ProvidedInterface>();
 
-    for (const f of files) {
+    for (const f of parseUnifiedDiff(diff)) {
+      // Only a contract file can change a contract. A route key in a test
+      // fixture has the same shape and says nothing to anybody's callers.
+      const source = contracts.has(f.path) ? f.path : f.renamedFrom && contracts.has(f.renamedFrom) ? f.renamedFrom : null;
+      if (source === null) continue;
+      /** Changed route -> the operations that changed on it; "*" means all of them. */
+      const changedPaths = new Map<string, Set<string>>();
+      const touch = (path: string, method: string) => {
+        const set = changedPaths.get(path) ?? new Set<string>();
+        set.add(method);
+        changedPaths.set(path, set);
+      };
+      const changedRpcs = new Set<string>();
+      const changedFields = new Set<string>();
       for (const h of f.hunks) {
         // The nearest path key seen so far, from ANY line including context.
         //
@@ -121,8 +144,11 @@ export class OrgGraph {
           if (pathHere) enclosingPath = pathHere;
           if (l.kind === "context") continue; // context locates a change, it is not one
 
-          if (pathHere) changedPaths.add(pathHere);
-          else if (enclosingPath && HTTP_METHOD_KEY.test(l.content)) changedPaths.add(enclosingPath);
+          if (pathHere) touch(pathHere, "*");
+          else if (enclosingPath) {
+            const method = HTTP_METHOD_KEY.exec(l.content)?.[1];
+            if (method) touch(enclosingPath, method.toUpperCase());
+          }
 
           const rpc = /rpc\s+(\w+)/.exec(l.content)?.[1];
           if (rpc) changedRpcs.add(rpc.toLowerCase());
@@ -130,16 +156,21 @@ export class OrgGraph {
           if (gqlField) changedFields.add(gqlField.toLowerCase());
         }
       }
-    }
 
-    return this.providersOf(repo)
-      .filter((p) => {
-        if (p.kind === "http") return changedPaths.has(p.id.split(" ")[1]);
-        if (p.kind === "grpc") return changedRpcs.has((p.id.split("/").pop() ?? "").toLowerCase());
-        if (p.kind === "graphql") return changedFields.has((p.id.split(".").pop() ?? "").toLowerCase());
-        return false;
-      })
-      .map((p) => p.id);
+      for (const p of mine) {
+        if (p.sourceFile !== source) continue;
+        if (p.kind === "http") {
+          const [method, path] = splitHttp(p.id);
+          const methods = changedPaths.get(path);
+          if (methods && (methods.has("*") || methods.has(method))) out.add(p);
+        } else if (p.kind === "grpc") {
+          if (changedRpcs.has((p.id.split("/").pop() ?? "").toLowerCase())) out.add(p);
+        } else if (p.kind === "graphql") {
+          if (changedFields.has((p.id.split(".").pop() ?? "").toLowerCase())) out.add(p);
+        }
+      }
+    }
+    return [...out];
   }
 }
 
@@ -161,7 +192,8 @@ function pathKeyIn(content: string): string {
 
 function matches(ref: ConsumerRef, iface: ProvidedInterface): boolean {
   if (ref.kind !== iface.kind) return false;
-  if (iface.kind === "package") return ref.key === iface.id;
+  // `@acme/lib/client` is an import of `@acme/lib`.
+  if (iface.kind === "package") return ref.key === iface.id || ref.key.startsWith(`${iface.id}/`);
   if (iface.kind === "grpc") {
     const method = (iface.id.split("/").pop() ?? "").toLowerCase();
     if (ref.key !== method) return false;
@@ -246,7 +278,7 @@ function capSites(refs: ConsumerRef[]): ConsumerRef[] {
   const seen = new Map<string, number>();
   const out: ConsumerRef[] = [];
   for (const r of refs) {
-    const key = `${r.kind} ${r.key} ${(r.scope ?? []).join(",")}`;
+    const key = `${r.kind}\u0000${r.key}\u0000${(r.scope ?? []).join(",")}`;
     const n = seen.get(key) ?? 0;
     if (n >= MAX_SITES_PER_REF) continue;
     seen.set(key, n + 1);

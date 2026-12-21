@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { parseUnifiedDiff, renameMap, type Finding } from "@cavix/core";
+import { parseUnifiedDiff, renameMap, SEVERITY_RANK, type Finding, type Severity } from "@cavix/core";
 
 // The per-pull-request finding ledger: the memory that makes a re-review a
 // CONTINUATION of the last one rather than a fresh opinion that replaces it.
@@ -396,6 +396,12 @@ export interface ReconcileResult {
   resolved: LedgerEntry[];
   /** Raised for the first time by this review. */
   fresh: Finding[];
+  /**
+   * Raised again although a person dismissed it, in code that has not changed
+   * since. The caller must not post these: "@cavixcode resolve" promises that
+   * nothing comes back unless the code does.
+   */
+  muted: Finding[];
   /** Raised by this review and also raised before: the ones being ignored. */
   repeated: LedgerEntry[];
   /**
@@ -444,8 +450,13 @@ export function reconcile(input: ReconcileInput): ReconcileResult {
   //
   // Only an explicit measurement counts. A caller that passes neither base makes
   // no claim, and no claim is not a rewrite.
+  //
+  // Knowing that the new head descends from the old one settles it: nothing was
+  // rewritten. Without that answer the base is the only hint there is, and it is
+  // a poor one, because a host reports the TIP of the target branch, which moves
+  // whenever anybody merges anything.
   const rebased =
-    input.baseSha !== undefined && input.priorBaseSha !== undefined && input.baseSha !== input.priorBaseSha;
+    input.linearHistory === undefined && input.baseSha !== undefined && input.priorBaseSha !== undefined && input.baseSha !== input.priorBaseSha;
   const forced = input.linearHistory === false;
   const historyRewritten = rebased || forced;
 
@@ -459,6 +470,7 @@ export function reconcile(input: ReconcileInput): ReconcileResult {
   }
 
   const next: LedgerEntry[] = [];
+  const muted: Finding[] = [];
   const carried: LedgerEntry[] = [];
   const resolved: LedgerEntry[] = [];
   const repeated: LedgerEntry[] = [];
@@ -468,6 +480,16 @@ export function reconcile(input: ReconcileInput): ReconcileResult {
     // re-opened: a human who dismissed a finding does not want it back on the
     // next push, and a fix that was verified once stays fixed.
     if (prev.state !== "open") {
+      const again = prev.state === "dismissed" ? reported.get(prev.fingerprint) : undefined;
+      // A dismissal answers for the code as it was. The policy gate is the
+      // owner's own rule and is not one person's to wave away.
+      if (again && again.immutable !== true && (historyRewritten || !codeMoved(prev, digests, regions))) {
+        muted.push(again);
+        reported.delete(prev.fingerprint);
+        // Re-stamped, so the comparison next time is against today's diff.
+        next.push({ ...prev, fileDigest: digests.get(prev.path) ?? "", ...regionStamp(regions.get(prev.path), again.line) });
+        continue;
+      }
       next.push(prev);
       continue;
     }
@@ -656,20 +678,21 @@ export function reconcile(input: ReconcileInput): ReconcileResult {
     carried,
     resolved,
     fresh,
+    muted,
     repeated,
     historyRewritten,
     renamed,
   };
 }
 
-/**
- * The region fields for an entry at `line`, or nothing at all.
- *
- * Spread into an entry, so a finding git could not place in a named region gets
- * NO region fields rather than empty ones. The difference matters: an empty
- * string would compare equal to another empty string and start carrying
- * findings on the strength of two absent measurements.
- */
+/** Has the code this entry points at changed since it was last stamped? */
+function codeMoved(e: LedgerEntry, digests: Map<string, string>, regions: Map<string, FileRegions>): boolean {
+  if ((digests.get(e.path) ?? "") === e.fileDigest) return false;
+  if (e.regionKey && e.regionDigest) return regions.get(e.path)?.bySymbol[e.regionKey] !== e.regionDigest;
+  return true;
+}
+
+/** Enough of the body to ask "is this still true?", bounded because it is stored. */
 function trimBody(body: string): string {
   const t = body.trim();
   return t.length > 800 ? `${t.slice(0, 797)}...` : t;
@@ -689,6 +712,14 @@ function fixStamp(f: Finding): Pick<LedgerEntry, "suggestion" | "endLine" | "fix
   };
 }
 
+/**
+ * The region fields for an entry at `line`, or nothing at all.
+ *
+ * Spread into an entry, so a finding git could not place in a named region gets
+ * NO region fields rather than empty ones. The difference matters: an empty
+ * string would compare equal to another empty string and start carrying
+ * findings on the strength of two absent measurements.
+ */
 function regionStamp(regions: FileRegions | undefined, line: number): Partial<LedgerEntry> {
   const key = regionAt(regions, line);
   if (key === "" || !regions) return {};
@@ -773,7 +804,8 @@ function trim(entries: LedgerEntry[]): LedgerEntry[] {
 
 /** The open entries, worst first, for rendering and for the verdict. */
 export function openEntries(ledger: PrLedger): LedgerEntry[] {
-  return ledger.entries.filter((e) => e.state === "open");
+  const rank = (e: LedgerEntry) => SEVERITY_RANK[e.severity as Severity] ?? 0;
+  return ledger.entries.filter((e) => e.state === "open").sort((a, b) => rank(b) - rank(a));
 }
 
 /**

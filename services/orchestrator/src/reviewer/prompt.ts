@@ -19,6 +19,8 @@ export interface PromptInput {
   files?: string;
   /** Open findings from earlier reviews, so the model does not re-raise them under new words. */
   priorFindings?: string;
+  /** The team's own written rules for the changed files. */
+  rules?: string;
 }
 
 export const REVIEW_SYSTEM_PROMPT = `You are Cavix, a precise code reviewer and a senior engineer. You review one pull request and you have two jobs: find the defects it introduces, and explain the change to the humans who will review it next.
@@ -88,6 +90,13 @@ export function buildUserMessage(input: PromptInput): string {
       input.priorFindings.trimEnd(),
     );
   }
+  if (input.rules && input.rules.trim() !== "") {
+    out.push(
+      "",
+      "Rules this team wrote for its own code. A change that breaks one is a finding even when the code works; name the rule in the body. Do not report code that follows them:",
+      input.rules.trimEnd(),
+    );
+  }
   if (input.files && input.files.trim() !== "") {
     out.push("", "Changed files at the head commit (line-numbered, for context):", input.files.trimEnd());
   }
@@ -136,8 +145,12 @@ export interface JudgeCandidate {
   window: string;
 }
 
-export function buildJudgeMessage(title: string, diff: string, candidates: JudgeCandidate[]): string {
-  const out: string[] = [`Pull request: ${title}`, "", "Proposed findings:"];
+export function buildJudgeMessage(title: string, diff: string, candidates: JudgeCandidate[], rules?: string): string {
+  const out: string[] = [`Pull request: ${title}`];
+  if (rules && rules.trim() !== "") {
+    out.push("", "The team's own rules for this code. A change that breaks one of these is a real finding, not a style preference:", rules.trimEnd());
+  }
+  out.push("", "Proposed findings:");
   for (const c of candidates) {
     const loc = c.endLine && c.endLine > c.line ? `${c.line}-${c.endLine}` : String(c.line);
     out.push(
@@ -285,8 +298,8 @@ export function buildAskMessage(input: AskInput): string {
   return [
     `Pull request title: ${input.title}`,
     "",
-    "Unified diff:",
-    "```diff",
+    "Diff (each line prefixed with its line number in the new file):",
+    "```",
     input.diff.trimEnd(),
     "```",
     "",

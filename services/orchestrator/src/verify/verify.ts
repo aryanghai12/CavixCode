@@ -50,6 +50,8 @@ export type VerifyStep = (
    * teardown hook and for the same reason, and absent means the default gate.
    */
   verifyByCategory?: Record<string, "always" | "never">,
+  /** The host this pull request lives on, when it is not the default one. */
+  client?: ReviewPlatform,
 ) => Promise<VerifyStepResult>;
 
 export interface VerifyStepOptions {
@@ -64,7 +66,7 @@ export interface VerifyStepOptions {
 export function makeVerifyStep(opts: VerifyStepOptions): VerifyStep {
   const maxFiles = opts.maxFiles ?? MAX_SOURCE_FILES;
 
-  return async (findings, ref, org, onTeardown, verifyByCategory) => {
+  return async (findings, ref, org, onTeardown, verifyByCategory, client) => {
     const untouched: VerifyStepResult = {
       surfaced: findings,
       suppressed: [],
@@ -79,7 +81,7 @@ export function makeVerifyStep(opts: VerifyStepOptions): VerifyStep {
     // prove a whole category would have the sources skipped out from under it.
     if (!findings.some((f) => opts.verifier.shouldVerify(f, verifyByCategory))) return untouched;
 
-    const files = await collectSources(opts.github, ref, findings, maxFiles);
+    const files = await collectSources(client ?? opts.github, ref, findings, maxFiles);
     if (files.length === 0) {
       opts.logger?.info("verification skipped: no source files could be read", {
         repo: `${ref.owner}/${ref.repo}`,

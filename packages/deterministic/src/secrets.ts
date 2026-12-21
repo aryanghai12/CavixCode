@@ -14,11 +14,17 @@ interface SecretPattern {
 
 const PATTERNS: SecretPattern[] = [
   { id: "aws-access-key-id", title: "AWS access key id committed", re: /\bAKIA[0-9A-Z]{16}\b/, severity: "high" },
-  { id: "private-key", title: "Private key committed", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/, severity: "critical" },
-  { id: "generic-api-key", title: "Hardcoded API key/secret", re: /\b(?:api[_-]?key|secret|token|passwd|password)\b\s*[:=]\s*["'][^"'\s]{12,}["']/i, severity: "high" },
+  { id: "private-key", title: "Private key committed", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----/, severity: "critical" },
+  { id: "generic-api-key", title: "Hardcoded API key/secret", 
+    // The name may be the tail of a longer one (DB_PASSWORD, clientSecret,
+    // AWS_SECRET_ACCESS_KEY) and may itself be quoted, as every JSON key is.
+    re: /(?<![A-Za-z0-9])[\w-]*(?:api[_-]?key|secret|token|passwd|password|access[_-]?key)["']?\s*[:=]\s*["'][^"'\s]{12,}["']/i, severity: "high" },
   { id: "slack-token", title: "Slack token committed", re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/, severity: "high" },
   { id: "google-api-key", title: "Google API key committed", re: /\bAIza[0-9A-Za-z\-_]{35}\b/, severity: "high" },
-  { id: "github-token", title: "GitHub token committed", re: /\bgh[pousr]_[0-9A-Za-z]{36}\b/, severity: "high" },
+  { id: "github-token", title: "GitHub token committed", re: /\b(?:gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]{60,})\b/, severity: "high" },
+  { id: "gitlab-token", title: "GitLab token committed", re: /\bglpat-[0-9A-Za-z_-]{20,}/, severity: "high" },
+  { id: "anthropic-api-key", title: "Anthropic API key committed", re: /\bsk-ant-[0-9A-Za-z_-]{24,}/, severity: "high" },
+  { id: "stripe-secret-key", title: "Stripe live secret key committed", re: /\b[rs]k_live_[0-9A-Za-z]{20,}\b/, severity: "critical" },
 ];
 
 /**
@@ -105,9 +111,12 @@ const FIXTURE_PATH = /(?:^|\/)(?:test|tests|__tests__|spec|specs|fixtures?|examp
  */
 export function looksLikeRealSecret(match: string, path: string): boolean {
   if (FIXTURE_PATH.test(path)) return false;
-  const value = /["']([^"']+)["']/.exec(match)?.[1] ?? "";
+  // The LAST quoted run: in JSON the key is quoted too.
+  const value = /["']([^"']+)["']\s*$/.exec(match)?.[1] ?? "";
   if (value.length < 16) return false;
   if (PLACEHOLDER.test(value)) return false;
+  // `tokenEndpointSecret: "/oauth/v2/..."`: an address is not a credential.
+  if (/^(?:[a-z][a-z0-9+.-]*:\/\/|\.{0,2}\/)/i.test(value)) return false;
   const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(value)).length;
   if (classes < 2) return false;
   return shannon(value) >= 3.3;

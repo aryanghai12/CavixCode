@@ -15,9 +15,11 @@ const BULLMQ = "bullmq";
 
 interface MinimalQueue {
   add(name: string, data: unknown, opts?: unknown): Promise<{ id?: string }>;
+  on?(event: "error", handler: (err: Error) => void): void;
   close(): Promise<void>;
 }
 interface MinimalWorker {
+  on?(event: "error", handler: (err: Error) => void): void;
   close(): Promise<void>;
 }
 interface MinimalBullMq {
@@ -35,6 +37,8 @@ export interface BullMqEngineOptions {
   queueName?: string;
   retries?: number;
   backoffMs?: number;
+  /** Reviews running at once in this process. Default 3. */
+  concurrency?: number;
   logger?: EngineLogger;
 }
 
@@ -81,15 +85,22 @@ export class BullMqEngine implements WorkflowEngine {
       async (job: { data: ReviewJob }) => {
         await handler(job.data);
       },
-      { connection: this.opts.connection },
+      // BullMQ defaults to ONE. A review takes minutes, so one large pull request
+      // held up every other repository, and a new push could never replace the
+      // review it made obsolete because nothing was free to pick it up.
+      { connection: this.opts.connection, concurrency: Math.max(1, this.opts.concurrency ?? 3) },
     );
-    this.logger.info("bullmq worker started", { queue: this.queueName });
+    // Without a listener a dropped Redis connection is an unhandled 'error' and
+    // takes the process down instead of being retried.
+    this.worker.on?.("error", (err) => this.logger.error("bullmq worker error", { err: err.message }));
+    this.logger.info("bullmq worker started", { queue: this.queueName, concurrency: Math.max(1, this.opts.concurrency ?? 3) });
   }
 
   async submit(job: ReviewJob): Promise<SubmitResult> {
     if (!this.queue) {
       const { Queue } = await this.lib();
       this.queue = new Queue(this.queueName, { connection: this.opts.connection });
+      this.queue.on?.("error", (err) => this.logger.error("bullmq queue error", { err: err.message }));
     }
     const added = await this.queue.add("review", job, {
       attempts: (this.opts.retries ?? 2) + 1,

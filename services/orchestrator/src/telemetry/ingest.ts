@@ -33,11 +33,11 @@ export interface CiIngestResult {
   workflows: string[];
 }
 
-export type CiIngestStep = (ref: PullRef, org: string, branch: string) => Promise<CiIngestResult | null>;
+export type CiIngestStep = (ref: PullRef, org: string, branch: string, client?: ReviewPlatform) => Promise<CiIngestResult | null>;
 
 export interface CiStore {
   /** Stored runs for a repository, plus when it was last refreshed. */
-  load(org: string): Promise<{ runs: BuildRun[]; fetchedAt: Record<string, string> }>;
+  load(org: string): Promise<{ runs: BuildRun[]; fetchedAt: Record<string, string>; unavailable?: boolean }>;
   save(org: string, repo: string, runs: BuildRun[]): Promise<void>;
 }
 
@@ -51,14 +51,16 @@ export interface CiIngestOptions {
 export function makeCiIngestStep(opts: CiIngestOptions): CiIngestStep {
   const staleMs = opts.staleMs ?? DEFAULT_CI_STALE_MS;
 
-  return async (ref, org, branch) => {
+  return async (ref, org, branch, client) => {
     const repo = `${ref.owner}/${ref.repo}`;
     const stored = await opts.store.load(org);
+    // Saving over a failed read would trade months of history for one page of it.
+    if (stored.unavailable) return null;
 
     const last = stored.fetchedAt[repo];
     if (last && Date.now() - Date.parse(last) < staleMs) return null;
 
-    const runs = await opts.github.listWorkflowRuns(ref, branch, RUNS_PER_FETCH);
+    const runs = await (client ?? opts.github).listWorkflowRuns(ref, branch, RUNS_PER_FETCH);
     if (runs.length === 0) {
       // No CI, Actions disabled, or the App has no `actions: read`. All three are
       // ordinary and none of them is worth a word on a pull request.

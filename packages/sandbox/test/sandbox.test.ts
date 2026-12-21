@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { LocalSandboxBackend, FakeSandboxBackend, shallowClone, containerPath } from "@cavix/sandbox";
+import { LocalSandboxBackend, FakeSandboxBackend, shallowClone, containerPath, selectBackend } from "@cavix/sandbox";
 
 const NODE = process.execPath;
 
@@ -90,4 +90,11 @@ test("shallowClone: fetches a single commit from a local repo (no network)", asy
     await rm(src, { recursive: true, force: true });
     await rm(dst, { recursive: true, force: true });
   }
+});
+
+test("selectBackend names only backends it can build", () => {
+  assert.equal(selectBackend("local").name, "local");
+  assert.equal(selectBackend("docker").name, "docker");
+  assert.throws(() => selectBackend("cloudflare"), /inside a Worker/);
+  assert.throws(() => selectBackend("nope"), /use local\|docker\)/);
 });

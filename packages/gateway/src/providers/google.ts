@@ -1,4 +1,5 @@
 import type { LLMProvider, LLMRequest, LLMResponse, ModelInfo } from "../provider.ts";
+import { DEFAULT_TIMEOUT_MS, geminiThinksByDefault, THINKING_HEADROOM, truncate } from "./traits.ts";
 
 // GoogleProvider calls the Gemini generateContent API directly over fetch — no
 // SDK, matching the Anthropic provider and the repo's dependency-free stance.
@@ -23,10 +24,10 @@ export interface GoogleOptions {
 
 interface GeminiResponse {
   candidates?: Array<{
-    content?: { parts?: Array<{ text?: string }> };
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
     finishReason?: string;
   }>;
-  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
   modelVersion?: string;
   responseId?: string;
   promptFeedback?: { blockReason?: string };
@@ -40,7 +41,7 @@ export class GoogleProvider implements LLMProvider {
 
   constructor(opts: GoogleOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/$/, "");
-    this.timeoutMs = opts.timeoutMs ?? 120_000;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchImpl = opts.fetchImpl ?? fetch;
   }
 
@@ -71,7 +72,7 @@ export class GoogleProvider implements LLMProvider {
           })),
           ...(req.system ? { systemInstruction: { parts: [{ text: req.system }] } } : {}),
           generationConfig: {
-            maxOutputTokens: req.maxTokens,
+            maxOutputTokens: req.maxTokens + (geminiThinksByDefault(model) ? THINKING_HEADROOM : 0),
             temperature: req.temperature ?? 0,
           },
         }),
@@ -94,15 +95,25 @@ export class GoogleProvider implements LLMProvider {
       }
 
       const text = (data.candidates[0].content?.parts ?? [])
+        // A thought summary is the model talking to itself, not its answer.
+        .filter((p) => p.thought !== true)
         .map((p) => p.text ?? "")
         .join("");
+      // A candidate that was cut off or blocked before any text is the same
+      // "nothing found" lie as no candidate at all.
+      const finish = data.candidates[0].finishReason;
+      if (text === "" && finish && finish !== "STOP") {
+        throw new Error(`google: the model returned no content (${finish})`);
+      }
 
       return {
         text,
         model: data.modelVersion ?? model,
         usage: {
           inputTokens: data.usageMetadata?.promptTokenCount ?? 0,
-          outputTokens: data.usageMetadata?.candidatesTokenCount ?? 0,
+          // Thinking is billed as output and reported separately.
+          outputTokens:
+            (data.usageMetadata?.candidatesTokenCount ?? 0) + (data.usageMetadata?.thoughtsTokenCount ?? 0),
         },
         providerRequestId: data.responseId,
       };
@@ -161,8 +172,4 @@ export async function listGoogleModels(
     if (!pageToken) break;
   }
   return out;
-}
-
-function truncate(s: string, n: number): string {
-  return s.length > n ? s.slice(0, n) + "…" : s;
 }

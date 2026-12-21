@@ -19,6 +19,7 @@ const EXT_TAG: Record<string, string> = {
 export function detectLanguages(files: SourceFile[]): Set<string> {
   const langs = new Set<string>();
   for (const f of files) {
+    if (/(?:^|\/)(?:[\w.-]+\.)?Dockerfile(?:\.[\w-]+)?$/i.test(f.path)) langs.add("docker");
     const ext = f.path.slice(f.path.lastIndexOf(".") + 1).toLowerCase();
     const tag = EXT_TAG[ext];
     if (tag) langs.add(tag);
@@ -70,8 +71,10 @@ export async function runDeterministic(opts: DeterministicOptions): Promise<Dete
         }
         try {
           const raw = await runner(spec, opts.workspaceDir!);
+          // Parse BEFORE claiming it ran: output nobody can read is a skip.
+          const parsed = spec.format === "semgrep" ? parseSemgrep(raw, opts.workspaceDir) : parseSarif(raw, spec.id, opts.workspaceDir);
           toolsRun.push(spec.id);
-          return spec.format === "semgrep" ? parseSemgrep(raw) : parseSarif(raw, spec.id);
+          return parsed;
         } catch {
           toolsSkipped.push(spec.id);
           return [] as Finding[];
@@ -112,6 +115,9 @@ function defaultSpawn(spec: ToolSpec, dir: string): Promise<string> {
         const p = spawn(spec.bin, spec.args(dir), { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
         let out = "";
         let err = "";
+        // Decoded as a stream, so a character split across two chunks survives.
+        p.stdout.setEncoding("utf8");
+        p.stderr.setEncoding("utf8");
         const timer = setTimeout(() => {
           p.kill("SIGKILL");
           reject(new Error(`${spec.id} timed out after ${TOOL_TIMEOUT_MS / 1000}s`));

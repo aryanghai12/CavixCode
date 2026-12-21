@@ -458,9 +458,11 @@ function renderInlineBody(
       "> [!IMPORTANT]",
       "> Review the change before committing: it replaces the highlighted lines exactly, and nothing else.",
       "",
-      platform === "gitlab" ? "```suggestion:-0+0" : "```suggestion",
+      // GitLab anchors to the LAST line and is told how many above it to replace.
+      // "-0" on a three-line fix pasted all three over one line.
+      `${fenceFor(suggestion)}suggestion${platform === "gitlab" ? `:-${anchored.end - anchored.start}+0` : ""}`,
       suggestion,
-      "```",
+      fenceFor(suggestion),
       "",
       "</details>",
     );
@@ -511,10 +513,11 @@ function renderFix(f: Finding, text: LineText): string[] {
     }
     before.push(t);
   }
+  const fence = fenceFor([...before, suggestion].join("\n"));
   const block =
     before.length > 0
-      ? ["```diff", ...before.map((l) => `-${l}`), ...suggestion.split("\n").map((l) => `+${l}`), "```"]
-      : ["```" + fenceLang(f.path), suggestion, "```"];
+      ? [`${fence}diff`, ...before.map((l) => `-${l}`), ...suggestion.split("\n").map((l) => `+${l}`), fence]
+      : [fence + fenceLang(f.path), suggestion, fence];
   return ["<details>", `<summary>${label}</summary>`, "", ...block, "", "</details>"];
 }
 
@@ -534,6 +537,16 @@ function agentPrompt(f: Finding): string[] {
     .filter((s) => s !== "")
     .join(" ");
   return ["<details>", "<summary>🤖 Prompt for AI Agents</summary>", "", "```", wrap(text, 100), "```", "", "</details>"];
+}
+
+/**
+ * A code fence that the code inside cannot close: one backtick longer than the
+ * longest run in it. A fix to a Markdown file used to end its own block early
+ * and spill the rest of the comment onto the page.
+ */
+function fenceFor(code: string): string {
+  const longest = Math.max(2, ...(code.match(/`{3,}/g) ?? []).map((r) => r.length));
+  return "`".repeat(longest + 1);
 }
 
 function wrap(text: string, width: number): string {
@@ -601,7 +614,13 @@ function prettyCmd(cmd: string): string {
 }
 
 /** Rewrite an inline comment as resolved, keeping the original under a fold. */
-export function buildResolvedComment(originalBody: string, fingerprint: string, sha: string, ref?: ReviewLinkRef): string {
+export function buildResolvedComment(
+  originalBody: string,
+  fingerprint: string,
+  sha: string,
+  ref?: ReviewLinkRef,
+  how?: LedgerEntry["resolution"],
+): string {
   const original = originalBody
     .replace(INLINE_MARKER, "")
     .replace(/<!--\s*cavix:inline:fp=[0-9a-f]{6,64}\s*-->/g, "")
@@ -609,7 +628,10 @@ export function buildResolvedComment(originalBody: string, fingerprint: string, 
   return [
     INLINE_MARKER,
     `${RESOLVED_MARKER_PREFIX}${fingerprint} -->`,
-    `_✅ Addressed in commit ${commitLink(sha, ref)}_`,
+    // Not "addressed" when nobody addressed it: Cavix took this one back.
+    how === "withdrawn"
+      ? `_✅ Withdrawn as of ${commitLink(sha, ref)}: Cavix re-checked this and no longer stands by it_`
+      : `_✅ Addressed in commit ${commitLink(sha, ref)}_`,
     "",
     "<details>",
     "<summary>Original comment</summary>",
@@ -771,9 +793,9 @@ function allPrompts(inline: Finding[], outside: Finding[], nitpicks: Finding[]):
     "<details>",
     "<summary>🤖 Prompt for all review comments with AI agents</summary>",
     "",
-    "```",
+    fenceFor(lines.join("\n")),
     ...lines,
-    "```",
+    fenceFor(lines.join("\n")),
     "",
     "</details>",
   ];
@@ -1359,7 +1381,14 @@ function changeRows(files: DiffFile[], cohorts: ChangeCohort[], walkthrough: Fil
       summary: summaries.slice(0, 3).join(" ") + (summaries.length > 3 ? ` And ${summaries.length - 3} more changes.` : ""),
     });
   }
-  return rows.slice(0, MAX_COHORT_ROWS);
+  if (rows.length <= MAX_COHORT_ROWS) return rows;
+  // Folded together, never cut off: a file missing from this table reads as one
+  // the review did not see.
+  const rest = rows.slice(MAX_COHORT_ROWS - 1);
+  return [
+    ...rows.slice(0, MAX_COHORT_ROWS - 1),
+    { label: "Everything else", files: rest.flatMap((r) => r.files), summary: `Smaller changes across ${rest.length} more areas.` },
+  ];
 }
 
 function describeFromDiff(f: DiffFile): string {
@@ -1441,19 +1470,26 @@ function blobUrl(path: string, ref?: ReviewLinkRef): string {
   const host = (ref.host ?? "https://github.com").replace(/\/+$/, "");
   if (host === "") return "";
   const repo = `${host}/${ref.owner}/${ref.repo}`;
-  const file = encodeURI(path);
+  // Per segment, and brackets too: `app/(shop)/[id]/page.tsx` is an ordinary path
+  // whose closing bracket would otherwise end the Markdown link.
+  const file = path.split("/").map((s) => encodeURIComponent(s).replace(/\(/g, "%28").replace(/\)/g, "%29")).join("/");
   switch (ref.platform ?? "github") {
     case "gitlab":
       return `${repo}/-/blob/${ref.headSha}/${file}`;
     case "bitbucket":
       return `${repo}/src/${ref.headSha}/${file}`;
     case "bitbucket-server":
-      return `${host}/projects/${ref.owner}/repos/${ref.repo}/browse/${file}?at=${ref.headSha}`;
+      return `${host}/${bitbucketScope(ref.owner)}/repos/${ref.repo}/browse/${file}?at=${ref.headSha}`;
     case "azure-devops":
       return `${host}/${ref.owner}/_git/${ref.repo}?path=/${file}&version=GC${ref.headSha}`;
     default:
       return `${repo}/blob/${ref.headSha}/${file}`;
   }
+}
+
+/** Data Center keeps a personal project ("~ada") under /users, not /projects. */
+function bitbucketScope(owner: string): string {
+  return owner.startsWith("~") ? `users/${owner.slice(1)}` : `projects/${owner}`;
 }
 
 /** The pull request itself, on its host, or "" when it cannot be named. */
@@ -1466,7 +1502,7 @@ export function pullUrl(ref?: ReviewLinkRef): string {
     case "bitbucket":
       return `${host}/${ref.owner}/${ref.repo}/pull-requests/${ref.number}`;
     case "bitbucket-server":
-      return `${host}/projects/${ref.owner}/repos/${ref.repo}/pull-requests/${ref.number}`;
+      return `${host}/${bitbucketScope(ref.owner)}/repos/${ref.repo}/pull-requests/${ref.number}`;
     case "azure-devops":
       return `${host}/${ref.owner}/_git/${ref.repo}/pullrequest/${ref.number}`;
     default:

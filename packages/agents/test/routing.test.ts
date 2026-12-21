@@ -171,3 +171,11 @@ test("a glob still refuses a path it does not describe", () => {
   });
   assert.equal(s.sensitivePath, false);
 });
+
+test("locking and row locks are read as concurrency", () => {
+  const sig = (line: string) => signalsFor({ diff: `diff --git a/x.go b/x.go\n--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-a\n+${line}\n` });
+  assert.equal(sig("s.mu.Lock()").concurrency, true);
+  assert.equal(sig("SELECT id FROM t WHERE id = $1 FOR UPDATE").concurrency, true);
+  assert.equal(sig("x := 1").concurrency, false);
+  assert.equal(sig("func (s *Store) Save(id string) error {").apiSurfaceChange, true);
+});

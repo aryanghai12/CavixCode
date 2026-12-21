@@ -76,8 +76,10 @@ class LocalSandboxInstance implements Sandbox {
 
       // Bounded: a test that prints in a loop must not take the orchestrator's
       // memory with it. The tail is what matters for a transcript anyway.
-      child.stdout?.on("data", (d) => (stdout = capped(stdout + d.toString())));
-      child.stderr?.on("data", (d) => (stderr = capped(stderr + d.toString())));
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdout?.on("data", (d: string) => (stdout = capped(stdout + d)));
+      child.stderr?.on("data", (d: string) => (stderr = capped(stderr + d)));
       child.on("error", (err) => {
         clearTimeout(timer);
         resolve({ code: -1, stdout, stderr: stderr + String(err), timedOut, durationMs: Date.now() - start });
@@ -92,7 +94,9 @@ class LocalSandboxInstance implements Sandbox {
   async destroy(): Promise<void> {
     if (this.destroyed) return;
     this.destroyed = true;
-    await rm(this.workdir, { recursive: true, force: true });
+    // Retried: Windows holds a killed process's files open for a moment, and a
+    // workspace that survives teardown is a retention violation.
+    await rm(this.workdir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 
   private resolve(relPath: string): string {
@@ -132,6 +136,7 @@ function cleanEnv(workdir: string, extra?: Record<string, string>): NodeJS.Proce
   for (const k of PASSED_THROUGH) if (process.env[k] !== undefined) env[k] = process.env[k];
   env.HOME = workdir;
   env.TMPDIR = workdir;
+  if (process.platform === "win32") env.TEMP = env.TMP = env.USERPROFILE = workdir;
   env.CI = "true";
   return { ...env, ...extra };
 }

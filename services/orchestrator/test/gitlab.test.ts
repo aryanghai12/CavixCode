@@ -63,7 +63,7 @@ test("a nested group is encoded as one project id, not three path segments", asy
   // and answers 404 for, on every call, for every customer using subgroups.
   const { gl, calls } = client({ "/merge_requests/12/changes": { changes: [] } });
   await gl.fetchPullDiff(REF);
-  assert.match(calls[0].url, /\/projects\/acme%2Fplatform%2Fbilling\/merge_requests\/12\/changes$/);
+  assert.match(calls[0].url, /\/projects\/acme%2Fplatform%2Fbilling\/merge_requests\/12\/changes\?/);
 });
 
 test("the assembled diff is one Cavix can actually parse", async () => {
@@ -100,7 +100,23 @@ test("a deleted file gets the /dev/null header a unified diff needs", async () =
       changes: [{ old_path: "gone.js", new_path: "gone.js", deleted_file: true, diff: "@@ -1,1 +0,0 @@\n-x\n" }],
     },
   });
-  assert.match(await gl.fetchPullDiff(REF), /^--- \/dev\/null$/m);
+  const [file] = parseUnifiedDiff(await gl.fetchPullDiff(REF));
+  assert.deepEqual([file.path, file.deleted, file.hunks[0].lines[0].kind], ["gone.js", true, "del"]);
+});
+
+test("new, renamed and withheld files each say what they are", async () => {
+  const { gl } = client({
+    "/merge_requests/12/changes": {
+      changes: [
+        { old_path: "new.js", new_path: "new.js", new_file: true, diff: "@@ -0,0 +1 @@\n+x\n" },
+        { old_path: "a.js", new_path: "b.js", renamed_file: true, diff: "" },
+        { old_path: "big.js", new_path: "big.js", too_large: true, diff: "" },
+      ],
+    },
+  });
+  const files = parseUnifiedDiff(await gl.fetchPullDiff(REF));
+  assert.deepEqual(files.map((f) => [f.path, f.added ?? false, f.renamedFrom]), [["new.js", true, undefined], ["b.js", false, "a.js"]]);
+  assert.deepEqual(gl.diffLimitations(REF).map((l) => l.path), ["big.js"], "never dropped without a word");
 });
 
 test("getPull reads the fields GitLab actually sends, including the old draft flag", async () => {

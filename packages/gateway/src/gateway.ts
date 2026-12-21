@@ -6,7 +6,7 @@ import {
   type OrgConfigResolver,
   type OrgLLMConfig,
 } from "./config.ts";
-import { computeCostUsd, DEFAULT_PRICING, type ModelPrice } from "./cost.ts";
+import { computeCostUsd, DEFAULT_PRICING, priceFor, type ModelPrice } from "./cost.ts";
 
 /** A structured, secret-free logger sink. */
 export interface GatewayLogger {
@@ -49,6 +49,13 @@ export interface GatewayOptions {
   resolverTtlMs?: number;
 }
 
+/**
+ * Ledger rows kept in memory. The gateway lives as long as the process, and an
+ * unbounded list of every call ever made is a slow leak on a busy deployment.
+ * The running total is kept separately, so trimming never loses spend.
+ */
+const MAX_LEDGER = 5_000;
+
 const noopLogger: GatewayLogger = { info() {}, warn() {} };
 
 /**
@@ -64,6 +71,7 @@ export class Gateway {
   private readonly pricing: Record<string, ModelPrice>;
   private readonly logger: GatewayLogger;
   private readonly ledger: CostRecord[] = [];
+  private totalUsd = 0;
   private readonly resolver?: OrgConfigResolver;
   private readonly resolverTtlMs: number;
   private readonly resolved = new Map<string, { cfg: OrgLLMConfig; exp: number }>();
@@ -129,8 +137,11 @@ export class Gateway {
     const response = await provider.complete(req, orgCfg.apiKey);
 
     const fp = keyFingerprint(orgCfg.apiKey);
-    const costUsd = computeCostUsd(response.model, response.usage, this.pricing);
-    if (!this.pricing[response.model]) {
+    // The provider names the model that answered; the id we asked for is the
+    // fallback when that name is one the table has never heard of.
+    const priced = priceFor(response.model, this.pricing) ? response.model : model;
+    const costUsd = computeCostUsd(priced, response.usage, this.pricing);
+    if (!priceFor(priced, this.pricing)) {
       this.logger.warn("gateway: no price for model, recording cost as 0", { model: response.model });
     }
     const record: CostRecord = {
@@ -145,6 +156,8 @@ export class Gateway {
       providerRequestId: response.providerRequestId,
     };
     this.ledger.push(record);
+    if (this.ledger.length > MAX_LEDGER) this.ledger.splice(0, this.ledger.length - MAX_LEDGER);
+    this.totalUsd += costUsd;
     this.logger.info("llm call", {
       org,
       provider: provider.name,
@@ -158,13 +171,13 @@ export class Gateway {
     return { response, cost: record };
   }
 
-  /** The full cost ledger, newest last. */
+  /** The most recent calls (see MAX_LEDGER), newest last. */
   costLog(): readonly CostRecord[] {
     return this.ledger;
   }
 
   /** Total spend across all recorded calls. */
   totalCostUsd(): number {
-    return Math.round(this.ledger.reduce((s, r) => s + r.costUsd, 0) * 1e6) / 1e6;
+    return Math.round(this.totalUsd * 1e6) / 1e6;
   }
 }

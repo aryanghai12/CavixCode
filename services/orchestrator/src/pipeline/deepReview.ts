@@ -50,6 +50,16 @@ export interface DeepReviewInput {
    * step re-fetching what the primary review just fetched.
    */
   sources?: Array<{ path: string; content: string }>;
+  /** The team's rule files, read for their rules and never reviewed. */
+  ruleFiles?: Array<{ path: string; content: string }>;
+  /** Specialists this repository switched off. */
+  disabledAgents?: readonly string[];
+  /**
+   * The host THIS pull request lives on. The step is built once around the
+   * default client, and reading a GitLab file through the GitHub one either
+   * fails or, on a name collision, reads somebody else's repository.
+   */
+  client?: ReviewPlatform;
 }
 
 export interface DeepReviewResult {
@@ -145,7 +155,7 @@ export function makeDeepReviewStep(opts: DeepReviewOptions): DeepReviewStep {
     //
     // What it must not do is then CLAIM full coverage, so `fullyScanned` is
     // reported and the caller drops the Deterministic Pass row when it is false.
-    const sourceFiles = input.sources && input.sources.length > 0 ? input.sources : await fetchSources(opts.github, input.ref, paths);
+    const sourceFiles = input.sources && input.sources.length > 0 ? input.sources : await fetchSources(input.client ?? opts.github, input.ref, paths);
     if (sourceFiles.length === 0) throw new Error("could not read any of the changed files");
     const fullyScanned = sourceFiles.length === paths.length;
     if (!fullyScanned) {
@@ -169,6 +179,8 @@ export function makeDeepReviewStep(opts: DeepReviewOptions): DeepReviewStep {
         gateway: opts.gateway,
         index,
         sourceFiles,
+        ...(input.ruleFiles && input.ruleFiles.length > 0 ? { ruleFiles: input.ruleFiles } : {}),
+        ...(input.disabledAgents ? { disabledAgents: input.disabledAgents } : {}),
         ...(opts.confidenceThreshold !== undefined ? { confidenceThreshold: opts.confidenceThreshold } : {}),
         ...(Object.keys(learned).length > 0 ? { thresholdByCategory: learned } : {}),
       },
@@ -207,6 +219,7 @@ export function makeDeepReviewStep(opts: DeepReviewOptions): DeepReviewStep {
       out_of_diff_tool_findings_dropped: result.outOfDiffDropped,
       dropped: result.droppedCount,
       surfaced: result.findings.length,
+      rules_applied: result.rulesApplied,
       calibrated_categories: Object.keys(learned).length,
       trace_steps: trace?.steps.length ?? 0,
       cost_usd: result.totalCostUsd,
@@ -217,8 +230,8 @@ export function makeDeepReviewStep(opts: DeepReviewOptions): DeepReviewStep {
       deterministicCount: result.deterministicCount,
       toolsRun: result.toolsRun.length,
       fullyScanned,
-      // Seven specialists ran; count the ones that actually answered.
-      ensembleAgents: Math.max(0, 7 - result.ensembleFailed.length),
+      // Count the specialists that actually answered, not the ones asked.
+      ensembleAgents: Math.max(0, result.ensembleSize - result.ensembleFailed.length),
       abstained: result.ensembleAbstained,
       droppedCount: result.droppedCount,
       calibratedCategories: Object.keys(learned).length,
@@ -226,7 +239,10 @@ export function makeDeepReviewStep(opts: DeepReviewOptions): DeepReviewStep {
       filesIndexed: sourceFiles.length,
       reach: {
         ...(result.context.reachResolution ? { resolution: result.context.reachResolution } : {}),
-        callerFiles: result.context.blastFiles,
+        // The files that CALL the change. `blastFiles` also holds the changed
+        // files, and listing those as call sites told a reviewer that a function
+        // nobody calls was used in the very file that defines it.
+        callerFiles: [...new Set(result.context.callerSymbols.map((id) => index.getSymbol(id)?.path).filter((p): p is string => !!p))],
         callerSymbols: result.context.callerSymbols,
         truncated: result.context.reachTruncated ?? [],
         // Measured off the same graph, so a route appears here exactly when the

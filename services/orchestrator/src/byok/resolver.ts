@@ -1,4 +1,5 @@
 import type { OrgConfigResolver, OrgLLMConfig } from "@cavix/gateway";
+import { CONTROL_PLANE_TIMEOUT_MS } from "../http.ts";
 
 // Fetches an org's BYOK config (provider + model + key) from the control-plane's
 // internal endpoint, so real reviews use the key each org configured on the SITE
@@ -34,6 +35,7 @@ export function makeControlPlaneResolver(opts: ControlPlaneResolverOptions): Org
     try {
       const res = await fetch(`${base}/api/internal/orgs/${encodeURIComponent(org)}/llm`, {
         headers: { authorization: `Bearer ${opts.token}` },
+        signal: AbortSignal.timeout(CONTROL_PLANE_TIMEOUT_MS),
       });
       if (!res.ok) {
         opts.logger?.warn("byok resolver: control-plane returned non-200", { org, status: res.status });

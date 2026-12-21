@@ -1,5 +1,5 @@
 import type { Finding } from "@cavix/core";
-import type { SandboxBackend, SandboxSpec } from "@cavix/sandbox";
+import type { ExecResult, Sandbox, SandboxBackend, SandboxSpec } from "@cavix/sandbox";
 import { detectSetup } from "./setup.ts";
 import type { TestGenerator } from "./testgen.ts";
 import {
@@ -77,7 +77,7 @@ export class Verifier {
   }
 
   async verify(finding: Finding, ctx: VerifyContext): Promise<VerificationResult> {
-    const setup = detectSetup(ctx.files);
+    const setup = detectSetup(ctx.files, finding.path);
     const exploit = finding.category === "security";
     const logs: StepLog[] = [];
     if (!setup) {
@@ -105,7 +105,14 @@ export class Verifier {
     // claimed a proof for code that never ran.
     const suggested = applySuggestion(finding, ctx.files);
 
-    const sbx = await this.sandbox.provision(this.spec);
+    let sbx: Sandbox;
+    try {
+      sbx = await this.sandbox.provision({ ...(setup.image ? { image: setup.image } : {}), ...this.spec });
+    } catch (err) {
+      // No sandbox is a fact about this host, not about the finding, and it must
+      // not take the other findings of the review down with it.
+      return inconclusive(exploit, `sandbox unavailable: ${(err as Error).message}`, logs, costUsd);
+    }
     try {
       for (const f of ctx.files) await sbx.writeFile(f.path, f.content);
       await sbx.writeFile(generated.testPath, generated.testCode);
@@ -116,9 +123,15 @@ export class Verifier {
       }
 
       // Pre-fix reproduction.
-      const tcmd = setup.runTest(generated.testPath);
+      const tcmd = setup.runTest(generated.testPath, generated.testCode);
       const r1 = await sbx.exec(tcmd.cmd, tcmd.args);
       logs.push(step("repro", tcmd, r1));
+      // A non-zero exit is only a reproduction if the test RAN and failed. A
+      // missing interpreter, an import that does not resolve and a syntax error
+      // in the generated test all exit non-zero as well, and every one of them
+      // used to be published as "Cavix ran the code and watched it happen".
+      const broken = didNotRun(r1);
+      if (broken) return inconclusive(exploit, `the reproduction could not run: ${broken}`, logs, costUsd);
       const reproduced =
         generated.semantics === "test-fails-on-bug" ? r1.code !== 0 : r1.code === 0;
 
@@ -148,7 +161,9 @@ export class Verifier {
           await sbx.writeFile(c.fix.path, c.fix.content);
           const r2 = await sbx.exec(tcmd.cmd, tcmd.args);
           last = { r: r2 };
-          const works = generated.semantics === "test-fails-on-bug" ? r2.code === 0 : r2.code !== 0;
+          // For an exploit "works" means the exploit now FAILS, and a fix that
+          // does not even parse makes everything fail. That is not a fix.
+          const works = !didNotRun(r2) && (generated.semantics === "test-fails-on-bug" ? r2.code === 0 : r2.code !== 0);
           if (works) {
             fixWorks = true;
             fixSource = c.source;
@@ -195,7 +210,9 @@ export class Verifier {
     } catch (err) {
       return inconclusive(exploit, `sandbox error: ${(err as Error).message}`, logs, costUsd);
     } finally {
-      await sbx.destroy(); // ephemeral, no residual code
+      // Ephemeral, no residual code. A teardown that throws must not replace the
+      // result being returned; the check below is what records that it failed.
+      await sbx.destroy().catch(() => undefined);
       // ...and then prove it. The hook comes from the per-review CONTEXT, never
       // from this object: a Verifier is built once at boot and shared by every
       // review running concurrently, so a hook held here would file one
@@ -212,6 +229,27 @@ export class Verifier {
       }
     }
   }
+}
+
+/**
+ * Why this run says nothing about the code, or "" when the test really ran.
+ *
+ * Reads the runner's own words, and only the ones that mean "could not load". A
+ * SyntaxError thrown INSIDE a test (JSON.parse on bad input) is a real failure;
+ * the one the module loader prints before any test starts is not, and the loader
+ * frame underneath it is what tells them apart.
+ */
+function didNotRun(r: ExecResult): string {
+  if (r.timedOut) return "it hit the time limit";
+  const out = `${r.stdout}\n${r.stderr}`;
+  if (r.code === -1 || r.code === 126 || r.code === 127) return "the test runner is not available in this sandbox";
+  if (/executable file not found|No module named ['"]?pytest/i.test(out)) return "the test runner is not available in this sandbox";
+  if (/ERR_MODULE_NOT_FOUND|Cannot find (?:module|package)|ERR_UNKNOWN_FILE_EXTENSION|ERR_UNSUPPORTED_DIR_IMPORT/.test(out)) return "an import did not resolve";
+  if (/^SyntaxError\b[\s\S]{0,300}?(?:compileSourceTextModule|module_job|wrapSafe)|ERR_(?:INVALID|UNSUPPORTED)_TYPESCRIPT_SYNTAX/m.test(out)) return "the code did not load";
+  if (/\[(?:build|setup) failed\]|no required module provides package|cannot find package/.test(out)) return "it did not compile";
+  if (/ModuleNotFoundError|ImportError while importing|ERROR collecting|collected 0 items|no tests ran/.test(out)) return "the test could not be collected";
+  if (/no tests to run|no test files|^(?:#|ℹ) tests 0$/m.test(out)) return "no test was executed";
+  return "";
 }
 
 /**
@@ -235,7 +273,7 @@ export function reproPath(wanted: string, files: ReadonlyArray<{ path: string }>
   const stem = name.slice(0, name.length - ext.length).replace(/\.(?:test|spec)$/, "").replace(/_test$/, "");
   const suffix = ext === ".go" ? "_cavix_repro_test.go" : ext === ".py" ? "_cavix_repro.py" : `.cavix-repro.test${ext}`;
   let candidate = `${dir}${ext === ".py" ? "test_" : ""}${stem}${suffix}`;
-  for (let i = 2; taken.has(candidate); i++) candidate = `${dir}${stem}${i}${suffix}`;
+  for (let i = 2; taken.has(candidate); i++) candidate = `${dir}${ext === ".py" ? "test_" : ""}${stem}${i}${suffix}`;
   return candidate;
 }
 

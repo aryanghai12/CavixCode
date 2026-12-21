@@ -25,7 +25,7 @@
 
 import { estimateTokens, type ContextItem } from "./types.ts";
 
-/** Where a rule came from. Later sources win a conflict. */
+/** Where a rule came from. An explicit `repo` rule wins over a `convention-file`. */
 export type RuleSource = "builtin" | "repo" | "convention-file" | "dashboard" | "learned";
 
 export interface RepoRule {
@@ -81,8 +81,13 @@ export function parseRuleFile(file: RuleFile, source: RuleSource): RepoRule | nu
   const trimmed = body.trim();
   if (trimmed === "") return null;
 
-  const id = str(meta.name) || slugOf(file.path);
-  const globs = list(meta.applies_to ?? meta.appliesTo);
+  // A CLAUDE.md in `services/api/` is about `services/api/`. Giving every one of
+  // them the id "claude" and repository-wide reach made the last one read
+  // replace all the others and then govern code it never mentioned.
+  const nestedIn = source === "convention-file" ? dirOf(file.path) : "";
+  const id = str(meta.name) || (nestedIn ? `${nestedIn.replace(/\//g, "-")}-` : "") + slugOf(file.path);
+  const declared = list(meta.applies_to ?? meta.appliesTo);
+  const globs = declared.length === 0 && nestedIn ? [`${nestedIn}/**`] : declared;
   return {
     id,
     description: str(meta.description) || firstSentence(trimmed),
@@ -101,8 +106,8 @@ export function parseRuleFile(file: RuleFile, source: RuleSource): RepoRule | nu
 /**
  * Read every rule out of a set of files.
  *
- * Order is precedence: builtins first, then repository rule files, then
- * convention files, so a `.cavix/rules` entry wins over a line in CONTRIBUTING.
+ * Order is precedence: builtins first, then convention files, then repository
+ * rule files, so a `.cavix/rules` entry wins over a line in CONTRIBUTING.
  * Later duplicates of an id replace earlier ones.
  */
 export function collectRules(files: readonly RuleFile[], builtins: readonly RepoRule[] = []): RepoRule[] {
@@ -110,14 +115,14 @@ export function collectRules(files: readonly RuleFile[], builtins: readonly Repo
   for (const b of builtins) byId.set(b.id, b);
 
   const ruleFiles = files.filter((f) => normalise(f.path).includes(RULE_DIR));
-  const conventionFiles = files.filter((f) => isConventionFile(f.path));
+  const conventionFiles = files.filter((f) => isConventionFile(f.path) && !normalise(f.path).includes(RULE_DIR));
 
-  for (const f of ruleFiles) {
-    const rule = parseRuleFile(f, "repo");
-    if (rule) byId.set(rule.id, rule);
-  }
   for (const f of conventionFiles) {
     const rule = parseRuleFile(f, "convention-file");
+    if (rule) byId.set(rule.id, rule);
+  }
+  for (const f of ruleFiles) {
+    const rule = parseRuleFile(f, "repo");
     if (rule) byId.set(rule.id, rule);
   }
   return [...byId.values()];
@@ -179,25 +184,37 @@ type Meta = Record<string, string | string[]>;
 /**
  * Split `---` frontmatter from the body.
  *
- * A deliberately small parser: scalars and inline `[a, b]` lists, which is
- * everything a rule needs. Anything it cannot read is skipped rather than
+ * A deliberately small parser: scalars, inline `[a, b]` lists and indented `- a`
+ * lists, which is everything a rule needs. Anything it cannot read is skipped rather than
  * guessed at, and a file whose frontmatter is malformed still contributes its
  * body as a repository-wide rule instead of vanishing.
  */
 export function splitFrontmatter(content: string): { meta: Meta; body: string } {
-  const text = content.replace(/^﻿/, "");
+  const text = content.replace(/^\uFEFF/, "");
   if (!/^---\r?\n/.test(text)) return { meta: {}, body: text };
-  const end = text.indexOf("\n---", 3);
-  if (end === -1) return { meta: {}, body: text };
+  const close = /\n---[ \t]*(?:\r?\n|$)/.exec(text.slice(3));
+  if (!close) return { meta: {}, body: text };
 
+  const end = close.index + 3;
   const head = text.slice(text.indexOf("\n") + 1, end);
-  const body = text.slice(text.indexOf("\n", end + 1) + 1);
+  const body = text.slice(end + close[0].length);
   const meta: Meta = {};
+  let listKey = "";
   for (const line of head.split(/\r?\n/)) {
+    // The list form YAML writers reach for first. Skipping it left `applies_to`
+    // empty, and empty means the whole repository, so a rule scoped to one
+    // directory was silently enforced everywhere.
+    const entry = /^\s*-\s+(.+)$/.exec(line);
+    if (entry && listKey) {
+      const prev = meta[listKey];
+      meta[listKey] = [...(Array.isArray(prev) ? prev : []), unquote(stripComment(entry[1]))].filter(Boolean);
+      continue;
+    }
     const m = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line.trim());
     if (!m) continue;
     const key = m[1];
-    const raw = m[2].trim();
+    const raw = stripComment(m[2]);
+    listKey = raw === "" ? key : "";
     if (raw.startsWith("[") && raw.endsWith("]")) {
       meta[key] = raw
         .slice(1, -1)
@@ -209,6 +226,18 @@ export function splitFrontmatter(content: string): { meta: Meta; body: string } 
     }
   }
   return { meta, body };
+}
+
+/** Drop a trailing ` # comment`, leaving a `#` inside quotes alone. */
+function stripComment(s: string): string {
+  const t = s.trim();
+  return /^["']/.test(t) ? t : t.replace(/\s+#.*$/, "").trim();
+}
+
+function dirOf(path: string): string {
+  const p = normalise(path);
+  const i = p.lastIndexOf("/");
+  return i === -1 ? "" : p.slice(0, i);
 }
 
 function unquote(s: string): string {

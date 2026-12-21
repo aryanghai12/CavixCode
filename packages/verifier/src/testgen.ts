@@ -53,9 +53,9 @@ Respond ONLY with JSON: {"testCode":"...","testPath":"...","fix":{"path":"...","
     const parsed = JSON.parse(extractJson(response.text));
     return {
       generated: {
-        testPath: parsed.testPath || setup.testPathFor(base),
+        testPath: typeof parsed.testPath === "string" && parsed.testPath.trim() !== "" ? parsed.testPath : setup.testPathFor(base),
         testCode: String(parsed.testCode ?? ""),
-        fix: parsed.fix ? { path: String(parsed.fix.path), content: String(parsed.fix.content) } : undefined,
+        fix: parsed.fix && typeof parsed.fix.path === "string" && typeof parsed.fix.content === "string" ? { path: String(parsed.fix.path), content: String(parsed.fix.content) } : undefined,
         semantics,
       },
       costUsd: cost.costUsd,

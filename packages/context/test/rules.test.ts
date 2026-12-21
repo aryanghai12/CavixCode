@@ -128,3 +128,31 @@ test("windows paths and ./ prefixes match the same rules", () => {
   assert.equal(rules.length, 1);
   assert.equal(rulesFor(rules, ["services\\api\\handler\\refund.ts"]).length, 1);
 });
+
+test("an explicit .cavix rule beats a convention file of the same name", () => {
+  const rules = collectRules([
+    { path: ".cavix/rules/contributing.md", content: "explicit" },
+    { path: "CONTRIBUTING.md", content: "general" },
+  ]);
+  assert.deepEqual(rules.map((r) => r.body), ["explicit"]);
+});
+
+test("a block list scopes a rule instead of applying it everywhere", () => {
+  const [r] = collectRules([{ path: ".cavix/rules/a.md", content: "---\nname: a\napplies_to:\n  - src/api/**  # handlers\n  - \"lib/**\"\n---\nbody" }]);
+  assert.deepEqual(r.appliesTo, ["src/api/**", "lib/**"]);
+  assert.equal(rulesFor([r], ["docs/x.md"]).length, 0);
+});
+
+test("nested convention files each keep their own directory", () => {
+  const rules = collectRules([
+    { path: "CLAUDE.md", content: "root" },
+    { path: "services/api/CLAUDE.md", content: "api" },
+  ]);
+  assert.equal(rules.length, 2);
+  assert.deepEqual(rulesFor(rules, ["web/x.ts"]).map((r) => r.body), ["root"]);
+  assert.equal(rulesFor(rules, ["services/api/x.ts"]).length, 2);
+});
+
+test("frontmatter with no body and no trailing newline is not a rule", () => {
+  assert.equal(collectRules([{ path: ".cavix/rules/a.md", content: "---\nname: a\n---" }]).length, 0);
+});

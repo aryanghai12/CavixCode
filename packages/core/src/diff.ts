@@ -27,6 +27,8 @@ export interface DiffFile {
   path: string;
   /** True if the new side is /dev/null (file deleted). */
   deleted: boolean;
+  /** True when the old side did not exist. Absent when the diff does not say. */
+  added?: boolean;
   hunks: DiffHunk[];
   /**
    * The path this file had before, when git detected a rename.
@@ -51,7 +53,7 @@ export interface DiffFile {
   similarity?: number;
 }
 
-const HUNK_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+const HUNK_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@([^\n]*)$/;
 const RENAME_FROM_RE = /^rename from (.+)$/;
 const RENAME_TO_RE = /^rename to (.+)$/;
 const SIMILARITY_RE = /^similarity index (\d+)%$/;
@@ -112,7 +114,10 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
     }
     if (raw.startsWith("diff --git")) {
       flushFile();
-      current = { path: "", deleted: false, hunks: [] };
+      // The header names the file even when nothing else will: a binary file, a
+      // mode change or an empty file has no `---`/`+++` pair, and reading only
+      // those lines made such a file vanish from the review without a word.
+      current = { path: pathFromHeader(raw), deleted: false, hunks: [] };
       hunk = null;
       oldPath = "";
       continue;
@@ -122,7 +127,15 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
     // only record of the file: git emits no `---`, no `+++` and no hunks at all.
     // Reading them here is what makes such a file visible downstream instead of
     // being filtered out as a nameless entry.
-    if (current) {
+    if (current && !hunk) {
+      if (raw.startsWith("new file mode")) {
+        current.added = true;
+        continue;
+      }
+      if (raw.startsWith("deleted file mode")) {
+        current.deleted = true;
+        continue;
+      }
       const sim = SIMILARITY_RE.exec(raw);
       if (sim) {
         current.similarity = parseInt(sim[1], 10);
@@ -130,20 +143,21 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
       }
       const from = RENAME_FROM_RE.exec(raw);
       if (from) {
-        current.renamedFrom = from[1].trim();
+        current.renamedFrom = unquotePath(from[1].trim());
         oldPath = current.renamedFrom;
         continue;
       }
       const to = RENAME_TO_RE.exec(raw);
       if (to) {
-        current.path = to[1].trim();
+        current.path = unquotePath(to[1].trim());
         continue;
       }
     }
     if (raw.startsWith("--- ")) {
       if (!current) current = { path: "", deleted: false, hunks: [] };
       const p = raw.slice(4).trim().split("\t")[0];
-      oldPath = p === "/dev/null" ? "" : stripPrefix(p);
+      oldPath = p === "/dev/null" ? "" : stripPrefix(unquotePath(p));
+      if (p === "/dev/null") current.added = true;
       continue;
     }
     if (raw.startsWith("+++ ")) {
@@ -153,9 +167,9 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
         current.deleted = true;
         // A deletion is still a change to a named file, and the name is the only
         // one it has left.
-        current.path = oldPath;
+        if (oldPath !== "") current.path = oldPath;
       } else {
-        current.path = stripPrefix(p);
+        current.path = stripPrefix(unquotePath(p));
       }
       continue;
     }
@@ -191,6 +205,57 @@ export function parseUnifiedDiff(diff: string): DiffFile[] {
   }
   flushFile();
   return files.filter((f) => f.path !== "" || f.deleted);
+}
+
+/**
+ * The path in a `diff --git a/x b/x` line, or "" when it cannot be read exactly.
+ *
+ * The two sides are separated by a space and paths may contain spaces, so this
+ * is only unambiguous when both sides name the same file, which is every case
+ * except a rename, and a rename carries its own `rename to` line.
+ */
+function pathFromHeader(line: string): string {
+  const rest = line.slice("diff --git".length).trim();
+  const quoted = /^"((?:[^"\\]|\\.)*)" "((?:[^"\\]|\\.)*)"$/.exec(rest);
+  if (quoted) return stripPrefix(unquotePath(`"${quoted[2]}"`));
+  const half = (rest.length - 1) / 2;
+  if (!Number.isInteger(half) || rest[half] !== " ") return "";
+  const a = stripPrefix(rest.slice(0, half));
+  const b = stripPrefix(rest.slice(half + 1));
+  return a === b ? b : "";
+}
+
+/**
+ * Undo git's C-style path quoting.
+ *
+ * git writes a path with non-ASCII bytes, quotes or control characters as
+ * `"b/caf\303\251.ts"`. Left alone, that literal string became the file's name,
+ * so no comment could anchor to it and no source for it could ever be fetched.
+ */
+function unquotePath(p: string): string {
+  if (!(p.length >= 2 && p.startsWith('"') && p.endsWith('"'))) return p;
+  const bytes: number[] = [];
+  const s = p.slice(1, -1);
+  const simple: Record<string, number> = { n: 10, t: 9, r: 13, a: 7, b: 8, f: 12, v: 11, '"': 34, "\\": 92 };
+  for (let i = 0; i < s.length; ) {
+    if (s[i] === "\\") {
+      const octal = /^[0-7]{3}/.exec(s.slice(i + 1));
+      if (octal) {
+        bytes.push(parseInt(octal[0], 8));
+        i += 4;
+        continue;
+      }
+      if (s[i + 1] in simple) {
+        bytes.push(simple[s[i + 1]]);
+        i += 2;
+        continue;
+      }
+    }
+    const ch = String.fromCodePoint(s.codePointAt(i)!);
+    bytes.push(...new TextEncoder().encode(ch));
+    i += ch.length;
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
 }
 
 function stripPrefix(p: string): string {
@@ -309,7 +374,7 @@ export function renderDiffForModel(diff: string, maxChars = 120_000): string {
       ? "deleted"
       : f.renamedFrom
         ? `renamed from ${f.renamedFrom}`
-        : f.hunks.length > 0 && f.hunks.every((h) => h.lines.every((l) => l.kind === "add"))
+        : f.added || (f.hunks.length > 0 && f.hunks.every((h) => h.lines.every((l) => l.kind === "add")))
           ? "added"
           : "modified";
     const block: string[] = [`## File: ${f.path} (${status})`];
@@ -327,7 +392,14 @@ export function renderDiffForModel(diff: string, maxChars = 120_000): string {
         }
       }
     }
-    const text = block.join("\n");
+    if (!f.deleted && f.hunks.length === 0) block.push("(no text changes: a binary, renamed, empty or mode-only file)");
+    let text = block.join("\n");
+    // One enormous file must not be exempt from the bound just for coming first:
+    // the provider rejects the whole request, and the review with it.
+    if (out.length === 0 && text.length > maxChars) {
+      const cut = text.lastIndexOf("\n", maxChars);
+      text = `${text.slice(0, cut > 0 ? cut : maxChars)}\n(rest of this file omitted for length)`;
+    }
     if (used + text.length > maxChars && out.length > 0) {
       omitted.push(f.path);
       continue;

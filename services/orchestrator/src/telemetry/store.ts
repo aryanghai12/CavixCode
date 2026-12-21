@@ -15,14 +15,19 @@ export interface CiStoreOptions {
   fetchImpl?: typeof fetch;
 }
 
-const EMPTY = { runs: [] as BuildRun[], fetchedAt: {} as Record<string, string> };
+interface Loaded {
+  runs: BuildRun[];
+  fetchedAt: Record<string, string>;
+  unavailable?: boolean;
+}
+const EMPTY: Loaded = { runs: [], fetchedAt: {}, unavailable: true };
 
 export function makeCiStore(opts: CiStoreOptions): CiStore {
   const base = opts.url.replace(/\/$/, "");
   const doFetch = opts.fetchImpl ?? fetch;
   const cacheMs = opts.cacheMs ?? 60_000;
   const timeoutMs = opts.timeoutMs ?? 8_000;
-  const cache = new Map<string, { at: number; value: typeof EMPTY }>();
+  const cache = new Map<string, { at: number; value: Loaded }>();
 
   const call = async (org: string, init: RequestInit): Promise<unknown> => {
     const abort = new AbortController();
@@ -45,8 +50,8 @@ export function makeCiStore(opts: CiStoreOptions): CiStore {
       const hit = cache.get(org);
       if (hit && Date.now() - hit.at < cacheMs) return hit.value;
       try {
-        const body = (await call(org, {})) as typeof EMPTY;
-        const value = { runs: body?.runs ?? [], fetchedAt: body?.fetchedAt ?? {} };
+        const body = (await call(org, {})) as Partial<Loaded> | null;
+        const value: Loaded = { runs: body?.runs ?? [], fetchedAt: body?.fetchedAt ?? {} };
         cache.set(org, { at: Date.now(), value });
         return value;
       } catch (err) {

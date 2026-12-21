@@ -175,3 +175,21 @@ test("rubbish in fromJSON yields an empty graph, not a crash", () => {
     assert.equal(OrgGraph.fromJSON(bad).indexedRepos().length, 0);
   }
 });
+
+test("impact is traced for the repo that changed, not another with the same route", () => {
+  const spec = JSON.stringify({ openapi: "3.0.0", paths: { "/users/{id}": { get: {}, delete: {} } } });
+  const g = new OrgGraph();
+  g.ingestRepo("a-first", [{ path: "openapi.json", content: spec }]);
+  g.ingestRepo("b-second", [{ path: "openapi.json", content: spec }]);
+  g.ingestRepo("web", [{ path: "x.js", content: 'fetch("https://b/users/1");\naxios.delete("https://b/users/1");\n' }]);
+  const diff = 'diff --git a/openapi.json b/openapi.json\n--- a/openapi.json\n+++ b/openapi.json\n@@ -1,3 +1,2 @@\n   "/users/{id}": {\n-    "delete": {},\n     "get": {}\n';
+  const edges = g.impactFromContractDiff("b-second", diff);
+  assert.deepEqual(edges.map((e) => [e.iface.repo, e.iface.id]), [["b-second", "DELETE /users/*"]], "and only the operation that changed");
+  assert.equal(g.impactFromContractDiff("b-second", diff.replaceAll("openapi.json", "test/fixture.json")).length, 0);
+});
+
+test("an rpc with an options block does not hide the ones after it", () => {
+  const g = new OrgGraph();
+  g.ingestRepo("svc", [{ path: "a.proto", content: 'package p;\nservice S {\n  rpc First(A) returns (B) { option (x) = { get: "/v1" }; }\n  rpc Second(A) returns (B);\n}\n' }]);
+  assert.deepEqual(g.providersOf("svc").map((p) => p.id), ["p.S/First", "p.S/Second"]);
+});

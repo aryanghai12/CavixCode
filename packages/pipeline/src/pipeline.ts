@@ -11,7 +11,7 @@ import {
   type PastDiscussions,
   type ReviewContext,
 } from "@cavix/context";
-import { AgentEnsemble, type ModelRouter, type ModelTierConfig } from "@cavix/agents";
+import { AGENTS, AgentEnsemble, type ModelRouter, type ModelTierConfig } from "@cavix/agents";
 import { adjudicate } from "@cavix/adjudicator";
 import { screen } from "@cavix/critic";
 import type { Gateway } from "@cavix/gateway";
@@ -33,6 +33,8 @@ export interface Phase1Deps {
   index: CodeIndex;
   /** Repo snapshot for deterministic scanning, policy, and context reads. */
   sourceFiles: SourceFile[];
+  /** Rule and convention files (CLAUDE.md, .cavix/rules/*), read for rules only. */
+  ruleFiles?: SourceFile[];
   policyEngine?: PolicyEngine;
   discussions?: PastDiscussions;
   embedder?: Embedder;
@@ -47,6 +49,8 @@ export interface Phase1Deps {
    */
   thresholdByCategory?: Record<string, number>;
   budgetTokens?: number;
+  /** Specialists the repository switched off, by id ("standards"). */
+  disabledAgents?: readonly string[];
   /** Bound on the full-file context handed to agents. Default 60k chars. */
   filesBudgetChars?: number;
 }
@@ -72,6 +76,8 @@ export interface Phase1Result {
   toolsRun: string[];
   toolsSkipped: string[];
   policyCount: number;
+  /** Specialists that were asked. */
+  ensembleSize: number;
   ensembleAbstained: string[];
   /** Agents whose model call failed outright, with the first error seen. */
   ensembleFailed: string[];
@@ -111,18 +117,21 @@ export async function runPhase1Review(input: Phase1Input, deps: Phase1Deps): Pro
     budgetTokens: deps.budgetTokens,
   });
 
-  // The team's own rules, read out of the repository snapshot Stage 2 already
-  // fetched. No extra call, no extra clone: they are files like any other.
+  // The team's own rules. Whoever built `sourceFiles` decides whether the rule
+  // files are among them; `ruleFiles` is for a caller that read them separately,
+  // because on most pull requests they are not files the change touched.
   //
   // Cavix knew a great deal about the CODE and nothing about the TEAM. It could
   // see that a handler builds a SQL string; it could not know this repository
   // decided that handlers never touch SQL, wrote it down, and has been enforcing
   // it by hand in every review since.
-  const rules = collectRules(deps.sourceFiles);
+  const rules = collectRules([...(deps.ruleFiles ?? []), ...deps.sourceFiles]);
 
   const [rawDeterministic, context] = await Promise.all([
     runDeterministic({ files: deps.sourceFiles }),
-    assembler.assemble({ org: input.org, diff: input.diff, rules }),
+    // The agents are shown the numbered diff separately, so the context budget
+    // is spent on what the diff does NOT say.
+    assembler.assemble({ org: input.org, diff: input.diff, rules, includeDiff: false }),
   ]);
 
   // Tools read whole files. Only what this change WROTE is this change's
@@ -140,15 +149,23 @@ export async function runPhase1Review(input: Phase1Input, deps: Phase1Deps): Pro
     input.policyConfig ?? { enabled: false, rules: {} },
   );
 
+  const contextPrompt = renderContextPrompt(context);
+  const filesPrompt = renderFilesForModel(deps.sourceFiles, input.diff, deps.filesBudgetChars);
+
   // Stage 8 ensemble, grounded with the assembled cross-file context.
-  const ensemble = new AgentEnsemble({ gateway: deps.gateway, router: deps.router, tierConfig: deps.tierConfig });
+  const ensemble = new AgentEnsemble({
+    gateway: deps.gateway,
+    router: deps.router,
+    tierConfig: deps.tierConfig,
+    agents: AGENTS.filter((a) => !(deps.disabledAgents ?? []).includes(a.id)),
+  });
   const ensembleResult = await ensemble.run({
     org: input.org,
     title: input.title,
     // Line-numbered, so a model copies a line number instead of computing it.
     diff: renderDiffForModel(input.diff),
-    contextPrompt: renderContextPrompt(context),
-    filesPrompt: renderFilesForModel(deps.sourceFiles, input.diff, deps.filesBudgetChars),
+    contextPrompt,
+    filesPrompt,
   });
 
   // Every agent failed: the model is unreachable, the id is wrong for this
@@ -177,7 +194,12 @@ export async function runPhase1Review(input: Phase1Input, deps: Phase1Deps): Pro
   const reports = screen(all, {
     diff: input.diff,
     knownSymbols: deps.index.allSymbolNames?.() ?? [],
-    contextText: renderContextPrompt(context),
+    // Everything the reviewers were shown, whole files included. Leaving those
+    // out marked a finding down for naming a variable it could plainly see.
+    contextText: `${contextPrompt}\n${filesPrompt}`,
+    // The real length of every file that was read, so a line past the end of one
+    // is caught here instead of being posted.
+    fileLines: new Map(deps.sourceFiles.map((f) => [f.path, f.content.split("\n").length])),
   });
   //
   // Two outcomes, and they are not the same thing. UNSUPPORTED is a fact about
@@ -218,6 +240,7 @@ export async function runPhase1Review(input: Phase1Input, deps: Phase1Deps): Pro
     toolsRun: deterministic.toolsRun,
     toolsSkipped: deterministic.toolsSkipped,
     policyCount: policyFindings.length,
+    ensembleSize: ensembleResult.perAgent.length,
     ensembleAbstained: ensembleResult.abstainedAgents,
     ensembleFailed: ensembleResult.failedAgents,
     ...(ensembleResult.failedAgents.length > 0
@@ -264,6 +287,7 @@ export function renderFilesForModel(
         lastEnd = ln + 40;
         if (windows.join("\n").length > 20_000) break;
       }
+      if (windows.length === 0) continue; // only deletions: nothing to show
       body = windows.join("\n...\n");
     }
     const block = `### ${f.path} (${lines} lines)\n${body}`;

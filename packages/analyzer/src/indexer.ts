@@ -187,6 +187,7 @@ export class CodeIndex {
   removeFile(path: string): void {
     this.removeFileSymbols(path);
     this.files.delete(path);
+    this.verified.delete(path);
     this.resolveEdges();
   }
 
@@ -431,10 +432,13 @@ export class CodeIndex {
     // The first occurrence keeps the plain id, so every id that exists today is
     // unchanged; later ones are disambiguated by their line.
     const usedIds = new Set<string>();
+    const located: Array<{ id: string; line: number }> = [];
     for (const d of defs) {
       let id = symbolId(path, d.name);
       if (usedIds.has(id)) id = `${id}@${d.line}`;
+      while (usedIds.has(id)) id += "'"; // two on one line
       usedIds.add(id);
+      located.push({ id, line: d.line });
       const node: SymbolNode = { id, name: d.name, path, line: d.line, kind: d.kind, language: parsed.language };
       this.symbols.set(id, node);
       symbolIds.push(id);
@@ -443,7 +447,7 @@ export class CodeIndex {
     }
     // Attribute each call to its enclosing symbol (nearest preceding def).
     const calls: ResolvedCall[] = parsed.calls.map((c) => ({
-      fromId: enclosingIdAtLine(defs, path, c.line),
+      fromId: enclosingIdAtLine(located, c.line),
       callee: c.callee,
       line: c.line,
     }));
@@ -493,7 +497,7 @@ export class CodeIndex {
         // Keep the WEAKEST resolution seen for a pair. Two call sites can reach
         // the same symbol, one provably and one by guess, and an edge is only as
         // trustworthy as its worst evidence.
-        const key = `${call.fromId} ${target.id}`;
+        const key = `${call.fromId}\u0000${target.id}`;
         const seen = this.edgeResolution.get(key);
         if (!seen || RESOLUTION_RANK[target.resolution] < RESOLUTION_RANK[seen]) {
           this.edgeResolution.set(key, target.resolution);
@@ -544,7 +548,7 @@ export class CodeIndex {
 
   /** How this caller edge was resolved, or undefined when there is no such edge. */
   edgeResolutionFor(fromId: string, toId: string): EdgeResolution | undefined {
-    return this.edgeResolution.get(`${fromId} ${toId}`);
+    return this.edgeResolution.get(`${fromId}\u0000${toId}`);
   }
 
   // Resolve a callee name to a target symbol, biasing toward (1) same file,
@@ -578,10 +582,13 @@ export class CodeIndex {
 
     // Reached through an import this file actually declares.
     const importedBasenames = new Set(from.importedModules.map(moduleBasename));
-    const viaImport = ids.filter((id) => {
-      const base = moduleBasename(this.symbols.get(id)!.path);
-      return importedBasenames.has(base) || from.importedNames.has(callee);
-    });
+    //
+    // A file the caller imports beats a bare imported NAME. Every candidate has
+    // that name by definition, so testing the two together let
+    // `import { send } from "./mail"` match the `send` in every other file too,
+    // and then reported a guess where the import had settled it.
+    const viaModule = ids.filter((id) => importedBasenames.has(moduleBasename(this.symbols.get(id)!.path)));
+    const viaImport = viaModule.length > 0 ? viaModule : from.importedNames.has(callee) ? ids : [];
     if (viaImport.length === 1) return { id: viaImport[0], resolution: "exact" };
     if (viaImport.length > 1) return { id: viaImport[0], resolution: "heuristic", candidates: viaImport.length };
 
@@ -597,15 +604,16 @@ export class CodeIndex {
 }
 
 function enclosingIdAtLine(
-  defs: { name: string; line: number }[],
-  path: string,
+  // By ID and not by name: attributing by name sent every call inside the second
+  // `run` of a file to the first one, so the wrong function gained its callees.
+  defs: { id: string; line: number }[],
   line: number,
 ): string | null {
-  let best: { name: string; line: number } | null = null;
+  let best: { id: string; line: number } | null = null;
   for (const d of defs) {
     if (d.line <= line && (!best || d.line > best.line)) best = d;
   }
-  return best ? symbolId(path, best.name) : null;
+  return best ? best.id : null;
 }
 
 function hashContent(content: string): string {

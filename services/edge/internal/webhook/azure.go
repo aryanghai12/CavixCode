@@ -65,12 +65,12 @@ var azureTriggerEvents = map[string]bool{
 type azurePullRequestEvent struct {
 	EventType string `json:"eventType"`
 	Resource  struct {
-		PullRequestID int    `json:"pullRequestId"`
-		Title         string `json:"title"`
-		Status        string `json:"status"`
-		IsDraft       bool   `json:"isDraft"`
-		SourceRefName string `json:"sourceRefName"`
-		TargetRefName string `json:"targetRefName"`
+		PullRequestID         int    `json:"pullRequestId"`
+		Title                 string `json:"title"`
+		Status                string `json:"status"`
+		IsDraft               bool   `json:"isDraft"`
+		SourceRefName         string `json:"sourceRefName"`
+		TargetRefName         string `json:"targetRefName"`
 		LastMergeSourceCommit struct {
 			CommitID string `json:"commitId"`
 		} `json:"lastMergeSourceCommit"`

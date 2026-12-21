@@ -30,6 +30,12 @@ export async function runAgent(spec: AgentSpec, input: AgentInput, opts: Ensembl
       ],
     });
     const parsed = parseAgentReply(response.text, spec);
+    if (parsed.unreadable) {
+      return {
+        agentId: spec.id, abstained: false, failed: true, error: "the model's reply was not readable JSON",
+        findings: [], model, tier: spec.tier, costUsd: cost.costUsd,
+      };
+    }
     return { agentId: spec.id, abstained: parsed.abstained, findings: parsed.findings, model, tier: spec.tier, costUsd: cost.costUsd };
   } catch (err) {
     // One agent failing must not sink the ensemble, but it must not be

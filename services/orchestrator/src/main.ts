@@ -469,11 +469,12 @@ async function main() {
     narrowRereviews: process.env.CAVIX_NARROW_REREVIEWS === "true",
     metrics,
     // "@cavixcode <question>" answers in prose instead of running a review.
-    answer: async (job, ref, orgId, question) => {
-      const diff = await github.fetchPullDiff(ref);
-      const { answer } = await reviewer.ask({ org: orgId, title: job.title ?? "", diff, question });
+    answer: async (job, _ref, orgId, question, { diff, tone }) => {
+      const { answer } = await reviewer.ask({ org: orgId, title: job.title ?? "", diff, question, tone });
       return answer;
     },
+    // Two minutes at most, which outlasts any review that is only posting.
+    postingRetry: { attempts: 24, delayMs: 5_000 },
     // The summary belongs in the PR description; opt out with =off.
     summaryInDescription: process.env.CAVIX_SUMMARY_IN_DESCRIPTION !== "off",
     // Coloured badges on the review header. Turn off for air-gapped GitHub
@@ -499,7 +500,7 @@ async function main() {
   // Durable engine: BullMQ if available, else inline (dev). Same port either way.
   const useBull = (process.env.CAVIX_ENGINE ?? "bullmq") === "bullmq";
   const engine = useBull
-    ? new BullMqEngine({ connection: bullConnection, logger: { info: (m, meta) => log("info", m, meta), error: (m, meta) => log("error", m, meta) } })
+    ? new BullMqEngine({ connection: bullConnection, concurrency: Number(process.env.CAVIX_REVIEW_CONCURRENCY ?? "3") || 3, logger: { info: (m, meta) => log("info", m, meta), error: (m, meta) => log("error", m, meta) } })
     : new InlineEngine({ logger: { info: (m, meta) => log("info", m, meta), error: (m, meta) => log("error", m, meta) } });
   engine.registerWorker(handler);
   if (engine instanceof BullMqEngine) await engine.start();
@@ -544,8 +545,13 @@ async function main() {
       });
       return; // bridge returned (clean shutdown)
     } catch (err) {
+      // Whatever it was. This used to exit on any message it did not recognise,
+      // and "read ECONNRESET", which is how a managed Redis says it dropped an
+      // idle connection, was one of those: the whole worker went down over it.
       const msg = (err as Error).message;
-      if (!/ECONNREFUSED|:6379|redis|AUTH|timeout|ENOTFOUND|ETIMEDOUT/i.test(msg)) throw err;
+      await currentSource?.close().catch(() => undefined);
+      currentSource = null;
+      if (controller.signal.aborted) return;
       health.redis = "unreachable";
       log("warn", "Redis not reachable yet; the service stays live and will retry", {
         err: msg,

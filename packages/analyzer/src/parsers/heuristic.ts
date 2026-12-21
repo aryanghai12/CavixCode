@@ -48,9 +48,28 @@ export class HeuristicParser implements Parser {
     const imports: ImportRef[] = [];
     const routes: RouteDef[] = [];
 
+    // An import list broken over several lines, joined back into one statement.
+    // Formatters break any list past the line width, so reading line by line
+    // lost the imports of exactly the files with the most of them.
+    let pending: { text: string; line: number } | null = null;
+    const js = language === "javascript" || language === "typescript";
+
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
+      const line = lines[i].replace(/\r$/, "");
       const lineNo = i + 1;
+      if (pending) {
+        pending.text += ` ${line.trim()}`;
+        const closed = js ? /["']/.test(line) || line.includes(";") : line.includes(")");
+        if (closed || lineNo - pending.line > 60) {
+          this.collectImports(language, js ? pending.text : pending.text.replace(/[()]/g, " "), pending.line, imports);
+          pending = null;
+        }
+        continue;
+      }
+      if (js ? /^\s*(?:import|export)\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{[^}]*$/.test(line) && !/[=(]/.test(line) : language === "python" && /^\s*from\s+[\w.]+\s+import\s+\([^)]*$/.test(line)) {
+        pending = { text: line, line: lineNo };
+        continue;
+      }
       this.collectDefs(language, line, lineNo, symbols);
       this.collectImports(language, line, lineNo, imports);
       this.collectCalls(line, lineNo, calls);
@@ -75,6 +94,10 @@ export class HeuristicParser implements Parser {
     const push = (method: string, route: string) => {
       if (route.startsWith("/")) out.push({ method: method.toUpperCase(), route, line: lineNo, guarded });
     };
+
+    // An HTTP CLIENT call has the same shape as a route and is its opposite:
+    // `axios.get("/api/users")` consumes an endpoint, it does not declare one.
+    if (/\b(?:axios|\$?http|https|httpClient|apiClient|client|fetcher|requests?|got|ky|superagent|session|cache|storage|localStorage|sessionStorage|map|params|headers)\s*\.\s*(?:get|post|put|patch|delete|head|options)\s*\(/i.test(line)) return;
 
     // app.get("/x"), router.post('/x'), r.Get("/x"), srv.Delete(`/x`)
     let m = /\.\s*(get|post|put|patch|delete|head|options|all|use)\s*\(\s*["'`]([^"'`]+)["'`]/i.exec(line);
@@ -101,17 +124,19 @@ export class HeuristicParser implements Parser {
       if (name && !NON_CALLEES.has(name)) out.push({ name, line: lineNo, kind });
     };
     if (lang === "javascript" || lang === "typescript") {
-      let m = /^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/.exec(line);
+      let m = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/.exec(line);
       if (m) push(m[1], "function");
-      m = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\b)/.exec(line);
+      m = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>|function\b)/.exec(line);
       if (m) push(m[1], "function");
-      m = /^\s*(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_$][\w$]*)/.exec(line);
+      m = /^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/.exec(line);
       if (m) push(m[1], "class");
-      // class method: "name(args) {" not preceded by a keyword
-      m = /^\s*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{?\s*$/.exec(line);
+      // class method: "name(args) {" or "name(args): Type {", not preceded by a
+      // keyword. The brace is required: without it every call statement in a
+      // codebase that omits semicolons read as the definition of a method.
+      m = /^\s*(?:public\s+|private\s+|protected\s+|static\s+|override\s+|readonly\s+|async\s+|get\s+|set\s+)*[*#]?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::[^{=]+)?\{(?:.*\}\s*;?)?\s*$/.exec(line);
       if (m && !/\b(function|if|for|while|switch|catch|return)\b/.test(line)) push(m[1], "method");
     } else if (lang === "python") {
-      const m = /^\s*def\s+([A-Za-z_]\w*)/.exec(line);
+      const m = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)/.exec(line);
       if (m) push(m[1], "function");
       const c = /^\s*class\s+([A-Za-z_]\w*)/.exec(line);
       if (c) push(c[1], "class");
@@ -126,10 +151,16 @@ export class HeuristicParser implements Parser {
 
   private collectImports(lang: Language, line: string, lineNo: number, out: ImportRef[]): void {
     if (lang === "javascript" || lang === "typescript") {
-      let m = /^\s*import\s+(?:\{([^}]*)\}\s+from\s+)?["']([^"']+)["']/.exec(line);
+      // Every form that names a module: side-effect, default, namespace, named,
+      // `import type`, and re-exports, which are imports that also export.
+      let m = /^\s*(?:import\s+(?:([^"']*?)\s*from\s*)?|export\s+([^"'=]*?)\s*from\s*)["']([^"']+)["']/.exec(line);
       if (m) {
-        const names = m[1] ? m[1].split(",").map((s) => s.trim().split(/\s+as\s+/)[0].trim()).filter(Boolean) : [];
-        out.push({ module: m[2], names, line: lineNo });
+        const clause = m[1] ?? m[2] ?? "";
+        const named = /\{([^}]*)\}/.exec(clause)?.[1] ?? "";
+        const names = named.split(",").map((s) => s.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0].trim()).filter(Boolean);
+        const dflt = /^(?:type\s+)?([A-Za-z_$][\w$]*)\s*(?:,|$)/.exec(clause.trim())?.[1];
+        if (dflt && dflt !== "type") names.push(dflt);
+        out.push({ module: m[3], names, line: lineNo });
         return;
       }
       m = /\brequire\(\s*["']([^"']+)["']\s*\)/.exec(line);
@@ -144,8 +175,8 @@ export class HeuristicParser implements Parser {
       m = /^\s*import\s+([\w.]+)/.exec(line);
       if (m) out.push({ module: m[1], names: [], line: lineNo });
     } else if (lang === "go") {
-      const m = /^\s*(?:import\s+)?"([^"]+)"\s*$/.exec(line);
-      if (m && line.includes('"')) out.push({ module: m[1], names: [], line: lineNo });
+      const m = /^\s*(?:import\s+)?(?:[A-Za-z_.][\w]*\s+)?"([^"]+)"\s*(?:\/\/.*)?$/.exec(line);
+      if (m) out.push({ module: m[1], names: [], line: lineNo });
     }
   }
 

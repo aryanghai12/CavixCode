@@ -20,14 +20,16 @@ import type { LedgerEntry } from "./ledger.ts";
 export const MATCH_LINE_WINDOW = 8;
 
 /**
- * Give each finding the fingerprint of the open ledger entry it re-raises.
+ * Give each finding the fingerprint of the open (or dismissed) ledger entry it re-raises.
  *
  * Returns new Finding objects; the input is not mutated. Each entry is claimed
  * at most once, best match first, so two distinct findings near each other do
  * not collapse into one identity.
  */
 export function matchPriorFindings(prior: readonly LedgerEntry[], findings: readonly Finding[]): Finding[] {
-  const open = prior.filter((e) => e.state === "open");
+  // Dismissed entries take part too. A finding somebody waved away comes back in
+  // new words as readily as an open one, and only a match can recognise it.
+  const open = prior.filter((e) => e.state === "open" || e.state === "dismissed");
   if (open.length === 0) return findings.map((f) => ({ ...f }));
 
   type Pair = { fi: number; ei: number; score: number };
@@ -35,7 +37,7 @@ export function matchPriorFindings(prior: readonly LedgerEntry[], findings: read
   findings.forEach((f, fi) => {
     open.forEach((e, ei) => {
       const s = similarity(f, e);
-      if (s > 0) pairs.push({ fi, ei, score: s });
+      if (s > 0) pairs.push({ fi, ei, score: s + (e.state === "open" ? 0.5 : 0) });
     });
   });
   pairs.sort((a, b) => b.score - a.score);

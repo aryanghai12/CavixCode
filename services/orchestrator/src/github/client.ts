@@ -106,6 +106,14 @@ export interface PullRef {
    * platform, which authenticate with a token held per workspace instead.
    */
   installationId: number;
+  /**
+   * The Cavix workspace that connected this repository, once the gate has said.
+   *
+   * Tokens for every host but GitHub are stored under it. Looking one up by the
+   * repository's owner only worked for a customer whose workspace happened to be
+   * spelled exactly like their GitLab group.
+   */
+  workspace?: string;
 }
 
 export type ReviewEvent = "COMMENT" | "REQUEST_CHANGES" | "APPROVE";
@@ -451,6 +459,13 @@ export interface ReviewPlatform {
    * made, because the caller's fallback (read everything) is always correct.
    */
   fetchCompareDiff?(ref: PullRef, fromSha: string, toSha: string): Promise<string>;
+  /**
+   * Is `ancestor` in the history of `descendant`?
+   *
+   * What tells an ordinary push from a rewritten branch. Optional: without it a
+   * re-review falls back to comparing base commits, which is conservative.
+   */
+  isAncestor?(ref: PullRef, ancestor: string, descendant: string): Promise<boolean>;
   /** Delete one inline review comment. Idempotent: a missing one is a success. */
   deleteReviewComment(ref: PullRef, commentId: number): Promise<void>;
   /**

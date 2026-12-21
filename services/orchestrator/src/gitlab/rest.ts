@@ -129,6 +129,8 @@ export class RestGitLabClient implements ReviewPlatform {
    * review that read it would anchor its findings to another project's commits.
    */
   private readonly diffRefs = new Map<string, DiffRefs>();
+  /** Files left out of each diff, keyed the same way and for the same reason. */
+  private readonly limits = new Map<string, DiffLimitation[]>();
 
   constructor(opts: RestGitLabOptions) {
     this.tokens = opts.tokens;
@@ -160,7 +162,7 @@ export class RestGitLabClient implements ReviewPlatform {
       // PRIVATE-TOKEN accepts a personal, project or group access token. Bearer
       // would only accept an OAuth token, which a self-managed admin is far less
       // likely to be able to issue.
-      "private-token": await this.tokens.token(ref.owner),
+      "private-token": await this.tokens.token(ref.workspace ?? ref.owner),
       accept: "application/json",
       "user-agent": "cavix-orchestrator",
     };
@@ -205,9 +207,20 @@ export class RestGitLabClient implements ReviewPlatform {
    */
   async fetchPullDiff(ref: PullRef): Promise<string> {
     const body = await this.json<{
-      changes?: Array<{ old_path?: string; new_path?: string; diff?: string; deleted_file?: boolean }>;
+      changes?: Array<{
+        old_path?: string;
+        new_path?: string;
+        diff?: string;
+        new_file?: boolean;
+        deleted_file?: boolean;
+        renamed_file?: boolean;
+        too_large?: boolean;
+        collapsed?: boolean;
+      }>;
+      overflow?: boolean;
       diff_refs?: Partial<DiffRefs>;
-    }>(ref, `/projects/${this.project(ref)}/merge_requests/${ref.number}/changes`);
+      // `access_raw_diffs` reads past the limits meant for GitLab's own web page.
+    }>(ref, `/projects/${this.project(ref)}/merge_requests/${ref.number}/changes?access_raw_diffs=true`);
     if (!body) throw new Error(`gitlab: merge request ${ref.owner}/${ref.repo}!${ref.number} not found`);
 
     // This response already carries what a discussion position needs, so keep
@@ -215,31 +228,48 @@ export class RestGitLabClient implements ReviewPlatform {
     // read, once per review, for three strings.
     const r = body.diff_refs;
     if (r?.base_sha && r.head_sha && r.start_sha) {
-      this.diffRefs.set(this.refsKey(ref), { base_sha: r.base_sha, head_sha: r.head_sha, start_sha: r.start_sha });
+      remember(this.diffRefs, this.refsKey(ref), { base_sha: r.base_sha, head_sha: r.head_sha, start_sha: r.start_sha });
     }
 
     const out: string[] = [];
+    const left: DiffLimitation[] = [];
+    if (body.overflow === true) {
+      left.push({ path: "(some files)", reason: "GitLab truncated its own list of changes for this merge request" });
+    }
     for (const c of body.changes ?? []) {
       const newPath = c.new_path ?? c.old_path ?? "";
       const oldPath = c.old_path ?? newPath;
-      if (!c.diff || !newPath) continue;
+      if (!newPath) continue;
+      if (!c.diff && (c.too_large || c.collapsed)) {
+        left.push({ path: newPath, reason: "GitLab considers this file's diff too large and did not send it" });
+        continue;
+      }
       out.push(`diff --git a/${oldPath} b/${newPath}`);
-      out.push(`--- ${c.deleted_file ? "/dev/null" : `a/${oldPath}`}`);
-      out.push(`+++ b/${newPath}`);
+      if (c.new_file) out.push("new file mode 100644");
+      if (c.deleted_file) out.push("deleted file mode 100644");
+      if (c.renamed_file && oldPath !== newPath) out.push(`rename from ${oldPath}`, `rename to ${newPath}`);
+      // A binary, a mode change or a pure rename has no text to show, and is
+      // still a file this merge request changes.
+      if (!c.diff) continue;
+      // The side that does not exist is /dev/null: the OLD side of a new file and
+      // the NEW side of a deleted one. Writing it the other way round presented
+      // every deletion to the reviewer as a file being added.
+      out.push(`--- ${c.new_file ? "/dev/null" : `a/${oldPath}`}`);
+      out.push(`+++ ${c.deleted_file ? "/dev/null" : `b/${newPath}`}`);
       out.push(c.diff.replace(/\n$/, ""));
     }
+    remember(this.limits, this.refsKey(ref), left);
     return out.length > 0 ? `${out.join("\n")}\n` : "";
   }
 
   /**
-   * GitLab hands over every changed file's diff, so nothing is left out.
+   * Files GitLab would not send a diff for.
    *
-   * The per-file `diff` strings are reassembled into a unified diff above, but
-   * they are GitLab's own hunks: nothing here is computed, so nothing here can
-   * be refused.
+   * It withholds one it considers too large, with an empty `diff` and a flag, and
+   * skipping those quietly meant the review claimed files nobody had read.
    */
-  diffLimitations(): DiffLimitation[] {
-    return [];
+  diffLimitations(ref: PullRef): DiffLimitation[] {
+    return this.limits.get(this.refsKey(ref)) ?? [];
   }
 
   async getPull(ref: PullRef): Promise<PullMeta> {
@@ -397,13 +427,27 @@ export class RestGitLabClient implements ReviewPlatform {
     return { id: note?.id ?? 0, htmlUrl: this.mrUrl(ref) };
   }
 
-  async findComment(ref: PullRef, marker: string): Promise<{ id: number } | null> {
+  async findComment(ref: PullRef, marker: string): Promise<{ id: number; body?: string } | null> {
     const notes = await this.json<Array<{ id: number; body?: string }>>(
       ref,
       `/projects/${this.project(ref)}/merge_requests/${ref.number}/notes?per_page=100&sort=desc`,
     );
     const found = (notes ?? []).find((n) => (n.body ?? "").includes(marker));
-    return found ? { id: found.id } : null;
+    return found ? { id: found.id, ...(found.body ? { body: found.body } : {}) } : null;
+  }
+
+  /** Delete one of our own notes. A missing one is a success. */
+  async deleteComment(ref: PullRef, commentId: number): Promise<void> {
+    await this.json(ref, `/projects/${this.project(ref)}/merge_requests/${ref.number}/notes/${commentId}`, { method: "DELETE" });
+  }
+
+  async isAncestor(ref: PullRef, ancestor: string, descendant: string): Promise<boolean> {
+    const base = await this.json<{ id?: string }>(
+      ref,
+      `/projects/${this.project(ref)}/repository/merge_base?refs[]=${encodeURIComponent(ancestor)}&refs[]=${encodeURIComponent(descendant)}`,
+    );
+    // Null is a 404: the old commit is gone, which is what a force-push does.
+    return base?.id === ancestor;
   }
 
   async updateComment(ref: PullRef, commentId: number, body: string): Promise<void> {
@@ -662,6 +706,18 @@ export class RestGitLabClient implements ReviewPlatform {
       /* fall through */
     }
     return { kind: "unknown", login: "" };
+  }
+}
+
+/** Merge requests whose per-diff details are remembered, so the maps stay bounded. */
+const MAX_TRACKED = 500;
+
+function remember<T>(map: Map<string, T>, key: string, value: T): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_TRACKED) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
   }
 }
 

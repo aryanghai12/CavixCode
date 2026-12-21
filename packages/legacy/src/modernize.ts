@@ -24,23 +24,32 @@ export function proposeModernization(finding: Finding, fileContent: string): Mod
   const line = fileContent.split("\n")[finding.line - 1] ?? "";
   switch (finding.ruleId) {
     case "cpp/unsafe-string": {
-      const m = /\bstrcpy\s*\(\s*([^,]+),\s*([^)]+)\)/.exec(line);
+      const m = /\bstrcpy\s*\(\s*([^,()]+?)\s*,\s*([^()]+?)\s*\)/.exec(line);
       if (!m) return null;
+      const [call, dst, src] = m;
+      // `sizeof` on a pointer is the size of the POINTER. Bounding a copy by it
+      // would truncate every string to seven characters, so without a visible
+      // array there is no size to use and nothing honest to propose.
+      if (new RegExp(`\\*\\s*(?:const\\s+)?${dst.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(fileContent)) return null;
       return mk(finding, {
         title: "strcpy → strncpy (bounded copy)",
-        rationale: "Replace the unbounded strcpy with strncpy bounded by the destination size to remove the overflow.",
+        rationale: "Replace the unbounded strcpy with strncpy bounded by the destination size, and terminate the result, to remove the overflow.",
         targetLanguage: "c",
         before: line.trim(),
-        after: `strncpy(${m[1].trim()}, ${m[2].trim()}, sizeof(${m[1].trim()}) - 1);`,
+        // One expression in place of one call: whatever else is on the line stays,
+        // and an unbraced \`if\` still guards all of it.
+        after: line.trim().replace(call, () => `(strncpy(${dst}, ${src}, sizeof(${dst}) - 1), ${dst}[sizeof(${dst}) - 1] = '\\0')`),
       });
     }
     case "plsql/dynamic-sql-concat": {
+      const after = bindVariables(line.trim());
+      if (!after) return null;
       return mk(finding, {
         title: "Concatenated dynamic SQL → bind variables",
         rationale: "Use EXECUTE IMMEDIATE ... USING with bind variables to eliminate the injection.",
         targetLanguage: "plsql",
         before: line.trim(),
-        after: line.replace(/\|\|\s*([A-Za-z_]\w*)/g, "").replace(/;?\s*$/, " USING $1;").trim(),
+        after,
       });
     }
     case "cobol/goto": {
@@ -55,6 +64,31 @@ export function proposeModernization(finding: Finding, fileContent: string): Mod
     default:
       return null;
   }
+}
+
+/**
+ * `'... id = ' || p_id;` as `'... id = :1' USING p_id;`, or null when the
+ * statement has a shape this cannot rewrite exactly.
+ *
+ * Refusing matters more than covering: a rewrite that drops a variable still
+ * looks like SQL, and it is somebody's production database.
+ */
+function bindVariables(statement: string): string | null {
+  const m = /^(EXECUTE\s+IMMEDIATE\s+)([\s\S]*?)\s*;$/i.exec(statement);
+  if (!m || /\b(?:USING|INTO)\b/i.test(m[2].replace(/'(?:[^']|'')*'/g, ""))) return null;
+  const parts = m[2].split(/\s*\|\|\s*/);
+  const vars: string[] = [];
+  let sql = "";
+  for (const part of parts) {
+    if (/^'(?:[^']|'')*'$/.test(part)) sql += part.slice(1, -1);
+    else if (/^[A-Za-z_][\w.$#]*$/.test(part)) sql += `:${vars.push(part)}`;
+    else return null;
+  }
+  if (vars.length === 0) return null;
+  // A value that was quoted by hand must lose its quotes: a bind variable is
+  // already a value, and `':1'` is the literal text ":1".
+  sql = sql.replace(/''(:\d+)''/g, "$1");
+  return `${m[1]}'${sql}' USING ${vars.join(", ")};`;
 }
 
 function mk(finding: Finding, m: Omit<Migration, "path">): ModernizationProposal {

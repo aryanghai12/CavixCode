@@ -69,3 +69,43 @@ test("AnthropicProvider: empty key fails closed", async () => {
     /api key is empty/,
   );
 });
+
+function claudeReply(over: Record<string, unknown> = {}) {
+  const bodies: any[] = [];
+  const fetchImpl = (async (_url: unknown, init?: RequestInit) => {
+    bodies.push(JSON.parse(init!.body as string));
+    return new Response(
+      JSON.stringify({ id: "m", model: bodies.at(-1).model, content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 }, ...over }),
+      { status: 200 },
+    );
+  }) as unknown as typeof fetch;
+  return { p: new AnthropicProvider({ fetchImpl }), bodies };
+}
+const ask = (model: string) => ({ model, messages: [{ role: "user" as const, content: "hi" }], maxTokens: 100, temperature: 0 });
+
+// Opus 4.7 onwards answer `temperature` with a 400. Cavix's default model is one
+// of them, so sending it "for determinism" failed every Claude review.
+test("AnthropicProvider: never sends temperature to a model that rejects it", async () => {
+  const { p, bodies } = claudeReply();
+  for (const m of ["claude-opus-5", "claude-opus-5-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-fable-5-2", "claude-opus-4-8", "claude-opus-4-7", "claude-something-9"]) {
+    await p.complete(ask(m), "k");
+    assert.ok(!("temperature" in bodies.at(-1)), m);
+  }
+  for (const m of ["claude-sonnet-4-6", "claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-opus-4-20250514"]) {
+    await p.complete(ask(m), "k");
+    assert.equal(bodies.at(-1).temperature, 0, m);
+  }
+});
+
+test("AnthropicProvider: a model that thinks by default gets room to think AND answer", async () => {
+  const { p, bodies } = claudeReply();
+  await p.complete(ask("claude-opus-5"), "k");
+  assert.ok(bodies.at(-1).max_tokens > 10_000);
+  await p.complete(ask("claude-opus-4-8"), "k");
+  assert.equal(bodies.at(-1).max_tokens, 100);
+});
+
+test("AnthropicProvider: a refusal is an error, not an empty review", async () => {
+  const { p } = claudeReply({ content: [], stop_reason: "refusal", stop_details: { category: "cyber" } });
+  await assert.rejects(() => p.complete(ask("claude-opus-5"), "k"), /declined this request \(cyber\)/);
+});

@@ -5,25 +5,35 @@ const VALID_SEVERITIES = new Set(["critical", "high", "medium", "low", "info"]);
 
 export interface ParsedAgentReply {
   abstained: boolean;
+  /**
+   * The reply was cut off or malformed before a single finding could be read.
+   * Not an abstention: the agent was saying something and nobody knows what.
+   */
+  unreadable?: boolean;
   findings: Finding[];
 }
 
 // Parse one agent's JSON reply into findings tagged with the agent + evidence.
-// A malformed reply abstains (safer than throwing inside a parallel ensemble).
+// Never throws inside the parallel ensemble; a reply that could not be read says so.
 export function parseAgentReply(text: string, spec: AgentSpec): ParsedAgentReply {
   const json = extractJsonObject(text);
-  if (!json) {
-    // Possibly truncated: keep every finding that closed before the cut.
-    const salvaged = salvageArrayObjects(text, "findings")
+  // Truncated, or one bad escape in one finding: keep every finding that can
+  // still be read rather than losing the lot.
+  const salvage = (): ParsedAgentReply => {
+    const findings = salvageArrayObjects(text, "findings")
       .map((f) => coerce(f, spec))
       .filter((f): f is Finding => f !== null);
-    return { abstained: salvaged.length === 0, findings: salvaged };
-  }
+    if (findings.length > 0) return { abstained: false, findings };
+    // Prose with no JSON in it ("No issues found.") is an abstention. JSON that
+    // was started and cannot be read is not.
+    return text.includes("{") ? { abstained: false, unreadable: true, findings } : { abstained: true, findings };
+  };
+  if (!json) return salvage();
   let raw: unknown;
   try {
     raw = JSON.parse(json);
   } catch {
-    return { abstained: true, findings: [] };
+    return salvage();
   }
   if (typeof raw !== "object" || raw === null) return { abstained: true, findings: [] };
   const obj = raw as Record<string, unknown>;

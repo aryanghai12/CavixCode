@@ -29,7 +29,7 @@
 //          (precision at or above `trustPrecision`)? Then show them more of it,
 //          by `maxDrop` and no further.
 //
-// Four guards, because the failure modes here are not hypothetical:
+// Five guards, because the failure modes here are not hypothetical:
 //   1. A window (default 90 days), so a bad week ages out on its own.
 //   2. A minimum per category, so ten decisions is the price of an opinion.
 //   3. A minimum per workspace, below which none of this applies at all.

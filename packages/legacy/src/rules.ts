@@ -12,6 +12,44 @@ interface LineRule {
   category: string;
   re: RegExp;
   body: string;
+  /**
+   * What a single line cannot show. Return false to drop the match.
+   *
+   * A rule titled "COMMIT inside a loop" that never looked for a loop fired on
+   * every COMMIT there is, and one titled "not checked for NULL" fired on code
+   * that checked it on the very next line.
+   */
+  confirm?: (lines: string[], index: number) => boolean;
+}
+
+/** Is line `index` inside an open LOOP ... END LOOP? */
+function insideLoop(lines: string[], index: number): boolean {
+  let depth = 0;
+  for (let i = 0; i <= index; i++) {
+    const code = lines[i].replace(/--.*$/, "").replace(/'[^']*'/g, "''");
+    for (const m of code.matchAll(/\bEND\s+LOOP\b|\bLOOP\b/gi)) depth += /^END/i.test(m[0]) ? -1 : 1;
+  }
+  return depth > 0;
+}
+
+/** Does anything in the next few lines test the pointer this line assigned? */
+function neverChecked(lines: string[], index: number): boolean {
+  const name = /([A-Za-z_]\w*)\s*=\s*(?:\([^)]*\)\s*)?[mc]alloc\s*\(/.exec(lines[index])?.[1];
+  if (!name) return true;
+  const after = lines.slice(index, index + 6).join("\n").slice(lines[index].indexOf(name) + name.length);
+  return !new RegExp(`(?:!\\s*${name}\\b|\\b${name}\\s*[=!]=\\s*(?:NULL|nullptr|0)\\b|\\b(?:if|assert)\\s*\\(\\s*${name}\\b)`).test(after);
+}
+
+/** Is this CIDR in an ingress rule? Open EGRESS is the default everywhere. */
+function notEgress(lines: string[], index: number): boolean {
+  for (let i = index; i >= 0; i--) {
+    if (/\begress\b/i.test(lines[i])) return false;
+    if (/type\s*=\s*"egress"/.test(lines[i])) return false;
+    if (/\bingress\b/i.test(lines[i]) || /^\s*(?:resource|module|data|variable)\b/.test(lines[i])) {
+      return !/_egress/.test(lines[i]);
+    }
+  }
+  return true;
 }
 
 const RULES: Partial<Record<LegacyLanguage, LineRule[]>> = {
@@ -23,12 +61,12 @@ const RULES: Partial<Record<LegacyLanguage, LineRule[]>> = {
   plsql: [
     { id: "plsql/dynamic-sql-concat", title: "SQL injection via concatenated dynamic SQL", category: "security", severity: "critical", re: /EXECUTE\s+IMMEDIATE\b[^;]*\|\|/i, body: "Dynamic SQL built with || and user input — SQL injection. Use bind variables (USING)." },
     { id: "plsql/when-others-null", title: "Exception swallowed by WHEN OTHERS THEN NULL", category: "reliability", severity: "high", re: /WHEN\s+OTHERS\s+THEN\s+NULL/i, body: "WHEN OTHERS THEN NULL hides every error. Log and re-raise, or handle specifically." },
-    { id: "plsql/commit-in-loop", title: "COMMIT inside a loop", category: "reliability", severity: "medium", re: /^\s*COMMIT\s*;/i, body: "Frequent COMMITs (esp. in loops) break atomicity and hurt performance." },
+    { id: "plsql/commit-in-loop", title: "COMMIT inside a loop", category: "reliability", severity: "medium", re: /^\s*COMMIT(?:\s+WORK)?\s*;/i, confirm: insideLoop, body: "Committing on every iteration breaks atomicity and hurts performance. Commit once, after the loop." },
   ],
   cpp: [
     { id: "cpp/unsafe-string", title: "Unbounded string function (buffer overflow risk)", category: "security", severity: "high", re: /\b(?:strcpy|strcat|gets|sprintf|scanf)\s*\(/, body: "Unbounded copy can overflow the destination. Use strncpy/strncat/snprintf and validate lengths." },
     { id: "cpp/system", title: "system() invocation", category: "security", severity: "high", re: /\bsystem\s*\(/, body: "system() with any dynamic input is command injection. Use execve with an argument vector." },
-    { id: "cpp/malloc-unchecked", title: "Allocation result not checked for NULL", category: "reliability", severity: "low", re: /=\s*malloc\s*\(/, body: "Check the malloc/calloc result for NULL before use." },
+    { id: "cpp/malloc-unchecked", title: "Allocation result not checked for NULL", category: "reliability", severity: "low", re: /=\s*(?:\([^)]*\)\s*)?[mc]alloc\s*\(/, confirm: neverChecked, body: "Check the malloc/calloc result for NULL before use." },
   ],
   java: [
     { id: "java/runtime-exec", title: "Runtime.exec with dynamic input", category: "security", severity: "high", re: /Runtime\.getRuntime\(\)\.exec\s*\(/, body: "Runtime.exec with concatenated input risks command injection. Use ProcessBuilder with an argument list." },
@@ -38,13 +76,16 @@ const RULES: Partial<Record<LegacyLanguage, LineRule[]>> = {
     { id: "csharp/sql-concat", title: "SqlCommand built by concatenation", category: "security", severity: "high", re: /new\s+SqlCommand\s*\([^)]*\+/, body: "Concatenated SQL — use parameterized SqlCommand (cmd.Parameters)." },
   ],
   terraform: [
-    { id: "tf/open-ingress", title: "Security group open to the world", category: "security", severity: "high", re: /0\.0\.0\.0\/0/, body: "0.0.0.0/0 exposes the resource to the entire internet. Restrict the CIDR." },
+    { id: "tf/open-ingress", title: "Security group open to the world", category: "security", severity: "high", re: /0\.0\.0\.0\/0/, confirm: notEgress, body: "0.0.0.0/0 exposes the resource to the entire internet. Restrict the CIDR." },
     { id: "tf/public-bucket", title: "Publicly readable storage", category: "security", severity: "high", re: /acl\s*=\s*"public-read"/, body: "public-read ACL exposes objects. Use private + signed URLs." },
   ],
   yaml: [
     { id: "yaml/privileged", title: "Privileged container", category: "security", severity: "high", re: /privileged:\s*true/, body: "privileged: true grants host-level access. Drop it and use least-privilege capabilities." },
   ],
 };
+
+// PL/SQL lives in .sql files at least as often as in .pls ones.
+RULES.sql = RULES.plsql;
 
 export function legacyRuleFindings(path: string, content: string, symbols: LegacySymbol[]): Finding[] {
   const lang = detectLegacyLanguage(path);
@@ -54,7 +95,7 @@ export function legacyRuleFindings(path: string, content: string, symbols: Legac
   const out: Finding[] = [];
   for (let i = 0; i < lines.length; i++) {
     for (const rule of rules) {
-      if (rule.re.test(lines[i])) {
+      if (rule.re.test(lines[i]) && (rule.confirm?.(lines, i) ?? true)) {
         const enclosing = enclosingSymbol(symbols, i + 1);
         out.push({
           path,

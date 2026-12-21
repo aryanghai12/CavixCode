@@ -27,7 +27,10 @@ import { renderFilesForModel } from "@cavix/pipeline";
 import type { Finding, ReviewResult } from "@cavix/core";
 import type { VerifyStep } from "../verify/verify.ts";
 import { preMergeUnavailable, runPreMergeChecks, type PreMergeResult } from "../policy/preMerge.ts";
-import { changedPaths, fetchSources, MAX_SOURCE_FILES } from "../sources.ts";
+import { changedPaths, fetchRuleFiles, fetchSources, MAX_SOURCE_FILES } from "../sources.ts";
+import { applyOverrides, fetchRepoOverrides } from "../byok/repoFile.ts";
+import type { RepoOverrides } from "@cavix/repoconfig";
+import { collectRules, ruleItems } from "@cavix/context";
 import {
   ALL_SECTIONS,
   DEFAULT_REVIEW_CONFIG,
@@ -41,12 +44,13 @@ import {
   dispatchCommand,
   isAutomatic,
   isPaused,
+  PAUSED_MARKER,
   STATUS_MARKER,
   type Dispatch,
   type ReviewMode,
 } from "./commands.ts";
 import { filterDiff } from "./pathFilter.ts";
-import { NOOP_RECORDER, type Recorder } from "@cavix/metrics";
+import { NOOP_RECORDER, type Recorder, type StageName } from "@cavix/metrics";
 import {
   reconcile,
   openEntries,
@@ -236,6 +240,13 @@ export interface ReviewWorkflowDeps {
    */
   runs?: RunClient;
   /**
+   * How long to wait for an earlier review that is mid-post, before giving up.
+   *
+   * Posting takes seconds, and a push that lands inside them has no other job
+   * coming to review it. Absent means do not wait, which is what a test wants.
+   */
+  postingRetry?: { attempts: number; delayMs: number };
+  /**
    * Let a re-review read only what the push changed.
    *
    * OFF by default, and the default is the honest one. Narrowing is sound for
@@ -334,7 +345,14 @@ export interface ReviewWorkflowDeps {
    * "@cavixcode <question>" replies that questions are not enabled here, rather
    * than falling back to a full review, which is what it used to do.
    */
-  answer?: (job: ReviewJob, ref: PullRef, org: string, question: string) => Promise<string>;
+  answer?: (
+    job: ReviewJob,
+    ref: PullRef,
+    org: string,
+    question: string,
+    /** From the pull request's own host, with the owner's excluded paths removed. */
+    context: { diff: string; tone: string },
+  ) => Promise<string>;
 }
 
 export interface ReviewOutcome {
@@ -374,6 +392,8 @@ export interface ReviewOutcome {
    * every line said the review had finished successfully.
    */
   skipped?: string;
+  /** The review ran and was thrown away for a newer commit. Already counted. */
+  superseded?: boolean;
   /**
    * The Cavix check run this review completed, or 0 when the deployment could
    * not create one (a PAT, or an App install without `checks: write`).
@@ -505,9 +525,15 @@ async function react(
  * status no matter how many attempts ran. Best-effort: never fails the job.
  */
 async function say(deps: ReviewWorkflowDeps, job: ReviewJob, ref: PullRef, body: string): Promise<void> {
-  const withMarker = `${STATUS_MARKER}\n${body}`;
   try {
     const existing = await deps.github.findComment(ref, STATUS_MARKER);
+    // The pause LIVES in this comment. Replacing it with an answer to "help"
+    // deleted the marker with it, and a pull request somebody had paused quietly
+    // started being reviewed again.
+    const paused = existing?.body?.includes(PAUSED_MARKER) === true;
+    const withMarker = paused
+      ? `${STATUS_MARKER}\n${PAUSED_MARKER}\n${body}\n\n<sub>Cavix is still paused on this pull request. Comment \`@cavixcode resume\` to start it again.</sub>`
+      : `${STATUS_MARKER}\n${body}`;
 
     // Editing was the whole point of this function, and editing is also what
     // made Cavix look broken.
@@ -570,27 +596,97 @@ export function isPermanentFailure(message: string): boolean {
     // The model declined. Asking the same model the same thing three more times
     // gets the same answer, three times slower, and the retries are invisible to
     // the person waiting.
-    /declined to review/i,
+    /declined to review|declined this request/i,
+    // Asking the same model the same question gets the same overrun.
+    /whole output budget/i,
   ].some((re) => re.test(message));
 }
 
-/** Run the full review workflow for one job and return what was posted. */
+export interface ReviewOverrides {
+  org?: string;
+  model?: string;
+  check?: ReviewCheck;
+  /** "summary" rewrites only the description. Set by "@cavixcode summary". */
+  mode?: ReviewMode;
+  /** Discard Cavix's earlier reviews and inline comments before posting. */
+  fresh?: boolean;
+}
+
+/** The in-flight slot a review holds, and how to give it back. */
+interface ReviewSlot {
+  release(status: "completed" | "failed", reason?: string): Promise<void>;
+}
+
+/**
+ * Run the full review workflow for one job and return what was posted.
+ *
+ * The slot is released HERE, on every way out. It used to be released at the two
+ * places that remembered to, and the others (nothing to review, a summary
+ * command, any thrown error) left a heartbeat running that kept the claim alive
+ * for up to two hours. Every later push was then a "duplicate" of a review that
+ * had finished, and a self-healing retry on another model was turned away by the
+ * very attempt it was retrying.
+ */
 export async function runReview(
   job: ReviewJob,
   deps: ReviewWorkflowDeps,
-  overrides: {
-    org?: string;
-    model?: string;
-    check?: ReviewCheck;
-    /** "summary" rewrites only the description. Set by "@cavixcode summary". */
-    mode?: ReviewMode;
-    /** Discard Cavix's earlier reviews and inline comments before posting. */
-    fresh?: boolean;
-  } = {},
+  overrides: ReviewOverrides = {},
+): Promise<ReviewOutcome> {
+  const slot: ReviewSlot = { release: async () => undefined };
+  try {
+    const outcome = await runReviewInSlot(job, deps, overrides, slot);
+    await slot.release("completed");
+    return outcome;
+  } catch (err) {
+    await slot.release("failed", (err as Error).message);
+    throw err;
+  }
+}
+
+/** Record how long a stage took, whether or not it succeeded. */
+async function clocked<T>(rec: Recorder, stage: StageName, work: () => Promise<T>): Promise<T> {
+  const started = Date.now();
+  try {
+    return await work();
+  } finally {
+    rec.stage(stage, (Date.now() - started) / 1000);
+  }
+}
+
+const repoSettings = new WeakMap<ReviewJob, Promise<RepoOverrides>>();
+
+/**
+ * What the owner chose on the dashboard, with the repository's own
+ * `.cavix.yaml` laid over it. The file is read once per job, however many steps
+ * ask, and always from the base branch: see byok/repoFile.ts.
+ */
+async function settingsFor(
+  deps: ReviewWorkflowDeps,
+  job: ReviewJob,
+  ref: PullRef,
+  org: string,
+  baseSha: string | undefined,
+): Promise<{ config: OrgReviewConfig; repo: RepoOverrides }> {
+  const base = deps.reviewConfig ? await deps.reviewConfig(org) : DEFAULT_REVIEW_CONFIG;
+  let pending = repoSettings.get(job);
+  if (!pending) {
+    pending = fetchRepoOverrides(deps.github, ref, baseSha || job.base_sha, deps.logger);
+    if (baseSha || job.base_sha) repoSettings.set(job, pending);
+  }
+  const repo = await pending;
+  return { config: applyOverrides(base, repo), repo };
+}
+
+async function runReviewInSlot(
+  job: ReviewJob,
+  deps: ReviewWorkflowDeps,
+  overrides: ReviewOverrides,
+  slot: ReviewSlot,
 ): Promise<ReviewOutcome> {
   const log = deps.logger ?? noopLogger;
   const metrics = deps.metrics ?? NOOP_RECORDER;
   const ref = refFromJob(job);
+  if (overrides.org) ref.workspace = overrides.org;
   // Wall-clock for the whole review, reported to the dashboard. Latency per PR is
   // one of the roadmap's product metrics and nothing was measuring it.
   const startedAt = Date.now();
@@ -686,12 +782,21 @@ export async function runReview(
   const runId = `${job.idempotency_key || ref.headSha}-${startedAt}`;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   if (deps.runs) {
-    const outcome = await deps.runs.claim(runRef, {
-      runId,
-      headSha: ref.headSha,
-      ...(job.base_sha ? { baseSha: job.base_sha } : {}),
-      ...(humanAsked ? { force: true } : {}),
-    });
+    const runs = deps.runs;
+    const claim = () =>
+      runs.claim(runRef, {
+        runId,
+        headSha: ref.headSha,
+        ...(job.base_sha ? { baseSha: job.base_sha } : {}),
+        ...(humanAsked ? { force: true } : {}),
+      });
+    let outcome = await claim();
+    // The earlier review is seconds from done. Dropping this job instead of
+    // waiting meant the newest commit was the one that never got reviewed.
+    for (let i = 0; outcome.decision === "wait" && i < (deps.postingRetry?.attempts ?? 0); i++) {
+      await new Promise((r) => setTimeout(r, deps.postingRetry!.delayMs));
+      outcome = await claim();
+    }
     if (outcome.decision === "duplicate") {
       log.info("a review of this commit is already running; not starting a second", {
         ...base,
@@ -758,6 +863,14 @@ export async function runReview(
     }, HEARTBEAT_EVERY_MS);
     // Never hold the process open waiting for a heartbeat.
     heartbeat.unref?.();
+    let released = false;
+    slot.release = async (status, reason) => {
+      if (released) return;
+      released = true;
+      if (heartbeat) clearInterval(heartbeat);
+      // Keyed on the run id, so a newer review that took the slot keeps it.
+      await runs.finish(runRef, runId, status, reason);
+    };
   }
 
   // Step 0b — put Cavix in the Checks box before any slow work, so the pull
@@ -775,11 +888,11 @@ export async function runReview(
   // decide what the model is even shown. Fetching the config afterwards is how
   // path filters ended up costing tokens on files the owner had excluded.
   const org = overrides.org || job.org;
-  const config = deps.reviewConfig ? await deps.reviewConfig(org) : DEFAULT_REVIEW_CONFIG;
+  const { config, repo: repoFile } = await clocked(metrics, "config", () => settingsFor(deps, job, ref, org, live?.baseSha));
   const mode: ReviewMode = overrides.mode ?? "full";
 
   // Step 2 — fetch the diff, then cut out the paths the owner excluded.
-  const fullDiff = await deps.github.fetchPullDiff(ref);
+  const fullDiff = await clocked(metrics, "diff", () => deps.github.fetchPullDiff(ref));
   // What the host could not hand over. Empty everywhere but Azure DevOps, which
   // returns changed PATHS rather than content, so Cavix builds the diff itself
   // and a file can be too large, too rewritten or binary. Read straight after
@@ -947,8 +1060,18 @@ export async function runReview(
   // The deep path fails soft into the primary pass alone. The primary pass is
   // the review: if it fails and the deep path succeeded, a summary-only call
   // writes the prose; if both fail, the error reaches the person.
+  // The team's own written rules, for the files this change touches. Read once
+  // and shown to every pass that has an opinion, or the reviewer enforces a
+  // standard the judge then throws out as a matter of taste.
+  const ruleFiles = await fetchRuleFiles(deps.github, ref, changedPaths(diff));
+  const rules = ruleItems(collectRules(ruleFiles), changedPaths(attentionDiff))
+    .map((i) => i.content)
+    .join("\n\n")
+    .slice(0, MAX_RULE_CHARS);
+
   const primaryInput = {
     ...proseInput,
+    ...(rules ? { rules } : {}),
     diff: attentionDiff,
     files: renderFilesForModel(sourceFiles, attentionDiff, 70_000),
     ...(priorOpen.length > 0 ? { priorFindings: priorFindingsList(priorOpen) } : {}),
@@ -962,14 +1085,17 @@ export async function runReview(
   const [primarySettled, deepSettled, proseSettled] = await Promise.allSettled([
     deps.reviewer.review(primaryInput),
     deep
-      ? deep({
+      ? clocked(metrics, "deep_review", () => deep({
           org,
           title: job.title,
           diff: attentionDiff,
           ref,
           thresholdByCategory: config.thresholdByCategory,
           sources: sourceFiles,
-        })
+          ruleFiles,
+          ...(repoFile.disabledAgents ? { disabledAgents: repoFile.disabledAgents } : {}),
+          client: deps.github,
+        }))
       : Promise.resolve(undefined),
     narrowed ? deps.reviewer.summarise(proseInput) : Promise.resolve(undefined),
   ]);
@@ -1048,14 +1174,16 @@ export async function runReview(
   if (result.findings.length > 0) {
     const missing = [...new Set(result.findings.map((f) => f.path))];
     await files.many(missing, MAX_SOURCE_FILES * 2);
-    const judged = await deps.reviewer.judge({
+    const candidates = result.findings;
+    const judged = await clocked(metrics, "grounding", () => deps.reviewer.judge({
       org,
       title: job.title,
       diff,
-      findings: result.findings,
+      findings: candidates,
       fileContent: (path) => files.peek(path),
+      ...(rules ? { rules } : {}),
       ...modelOverride,
-    });
+    }));
     result = { ...result, findings: judged.findings, costUsd: result.costUsd + judged.costUsd };
     refutedCount = judged.rejected.length;
     unconfirmedCount = judged.unconfirmed.length;
@@ -1119,7 +1247,8 @@ export async function runReview(
   let crossRepoConsumers = 0;
   if (deps.blastRadius) {
     try {
-      const impact = await deps.blastRadius({ org, ref, diff });
+      const trace = deps.blastRadius;
+      const impact = await clocked(metrics, "cross_repo", () => trace({ org, ref, diff }));
       if (impact.findings.length > 0) {
         result.findings = [...impact.findings, ...result.findings];
         crossRepoConsumers = impact.consumers;
@@ -1149,7 +1278,8 @@ export async function runReview(
   let ciTrends: Finding[] = [];
   if (deps.regression) {
     try {
-      const ci = await deps.regression({ org, ref });
+      const warn = deps.regression;
+      const ci = await clocked(metrics, "ci_telemetry", () => warn({ org, ref }));
       ciRunsAnalysed = ci.runsAnalysed;
       // Context, NOT findings. A default-branch trend says nothing about this
       // change: it is not on a line of it, nobody can fix it in this pull
@@ -1184,13 +1314,15 @@ export async function runReview(
           `this pull request changes ${paths.length} files, more than the ${MAX_SOURCE_FILES} Cavix reads per review`,
         );
       } else {
-        const files = await fetchSources(deps.github, ref, paths);
+        const files = await clocked(metrics, "pre_merge", () => fetchSources(deps.github, ref, paths));
+        const read = new Set(files.map((f) => f.path));
         // fetchSources swallows per-file failures by design, so "no files" is
         // the likely shape of a broken gate — not an exception.
         preMerge = runPreMergeChecks(
           config.preMergeChecks.rules,
           files,
           commentableLines(parseUnifiedDiff(diff)),
+          paths.filter((p) => !read.has(p)),
         );
       }
       result.findings = [...preMerge.findings, ...result.findings];
@@ -1234,12 +1366,10 @@ export async function runReview(
       // sandbox runs on findings the default gate would skip; where they accept
       // essentially everything, it stops running on the ones proof would not
       // change. Critical, high and security are proven regardless.
-      const outcome = await deps.verify(
-        result.findings,
-        ref,
-        org,
-        retention.onTeardown,
-        config.verifyByCategory,
+      const prove = deps.verify;
+      const toProve = result.findings;
+      const outcome = await clocked(metrics, "verify", () =>
+        prove(toProve, ref, org, retention.onTeardown, config.verifyByCategory, deps.github),
       );
       result.findings = outcome.surfaced;
       suppressedCount = outcome.suppressed.length;
@@ -1252,12 +1382,13 @@ export async function runReview(
       // REPRODUCED one comes back; anything less stays dropped, because the
       // judge's "no" stands unless the code itself contradicts it.
       if (contested.length > 0) {
-        const second = await deps.verify(
+        const second = await prove(
           contested.map((c) => c.finding),
           ref,
           org,
           retention.onTeardown,
           config.verifyByCategory,
+          deps.github,
         );
         verifyCost += second.costUsd;
         const proven = second.surfaced.filter((f) => f.verification?.status === "VERIFIED");
@@ -1331,6 +1462,20 @@ export async function runReview(
       const state = priorLedger ?? (await deps.ledger.fetch({ org, repo: job.repo, pr: job.pr_number }));
       ledgerKnown = state.known;
 
+      // Does the new head descend from the one last reviewed? This is the only
+      // real answer to "was the history rewritten". The base commit is not: a
+      // host reports the tip of the target branch, which moves whenever anybody
+      // merges, and reading that as a rebase cleared nothing for anyone working
+      // against a busy main branch.
+      const lastHead = state.ledger.lastHeadSha;
+      let linearHistory: boolean | undefined;
+      if (lastHead && lastHead !== ref.headSha && deps.github.isAncestor) {
+        linearHistory = await deps.github.isAncestor(ref, lastHead, ref.headSha).catch(() => undefined);
+      }
+      const rewritten =
+        linearHistory === false ||
+        (linearHistory === undefined && !!job.base_sha && !!state.ledger.lastBaseSha && job.base_sha !== state.ledger.lastBaseSha);
+
       // Identity first: a finding this review raised that an earlier review
       // already raised, perhaps reworded, takes the earlier identity. Without
       // this the old one looked fixed and the new one looked new, every push.
@@ -1347,7 +1492,7 @@ export async function runReview(
       const candidates = openEntries(state.ledger).filter(
         (e) => !raisedNow.has(e.fingerprint) && digests.has(e.path) && digests.get(e.path) !== e.fileDigest,
       );
-      if (candidates.length > 0 && !(job.base_sha && state.ledger.lastBaseSha && job.base_sha !== state.ledger.lastBaseSha)) {
+      if (candidates.length > 0 && !rewritten) {
         try {
           await files.many(candidates.map((e) => e.path), MAX_SOURCE_FILES * 2);
           let deltaForCheck = "";
@@ -1439,8 +1584,15 @@ export async function runReview(
         ...(job.base_sha ? { baseSha: job.base_sha } : {}),
         ...(state.ledger.lastHeadSha ? { priorHeadSha: state.ledger.lastHeadSha } : {}),
         ...(state.ledger.lastBaseSha ? { priorBaseSha: state.ledger.lastBaseSha } : {}),
+        ...(linearHistory !== undefined ? { linearHistory } : {}),
       });
       carried = folded.carried;
+      // Somebody already said no to these, and the code is the same code.
+      if (folded.muted.length > 0) {
+        const muted = new Set(folded.muted);
+        result = { ...result, findings: result.findings.filter((f) => !muted.has(f)) };
+        log.info("left out findings a person already dismissed", { ...base, dismissed: folded.muted.length });
+      }
       // A CI trend that was wrongly recorded as a finding is cleared without a
       // word: telling the reader it was "resolved" would repeat the mistake.
       resolvedNow = folded.resolved.filter((e) => !silent.has(e.fingerprint));
@@ -1571,7 +1723,7 @@ export async function runReview(
       });
       metrics.review("superseded");
       await check.finish(ref, "neutral", "Superseded by a newer commit", "A newer commit was pushed while this review ran. Cavix reviews the newest commit instead.");
-      return emptyOutcome(check.runId, "superseded by a newer commit");
+      return { ...emptyOutcome(check.runId, "superseded by a newer commit"), superseded: true };
     }
   }
   try {
@@ -1583,9 +1735,7 @@ export async function runReview(
       log.info("discarding this review before it posted", { ...base, why });
       metrics.review("superseded");
       await check.finish(ref, "neutral", "Review discarded", `Cavix did not post this review: ${why}.`);
-      if (heartbeat) clearInterval(heartbeat);
-      if (deps.runs) await deps.runs.finish(runRef, runId, "completed");
-      return emptyOutcome(check.runId, why);
+      return { ...emptyOutcome(check.runId, why), superseded: true };
     }
   } catch {
     // Could not re-read. The pull request was open a moment ago; post.
@@ -1801,7 +1951,7 @@ export async function runReview(
         for (const r of plan.resolve) {
           try {
             if (deps.github.updateReviewComment) {
-              await deps.github.updateReviewComment(ref, r.id, buildResolvedComment(r.body, r.fingerprint, ref.headSha, linkRef));
+              await deps.github.updateReviewComment(ref, r.id, buildResolvedComment(r.body, r.fingerprint, ref.headSha, linkRef, resolvedNow.find((e) => e.fingerprint === r.fingerprint)?.resolution));
             } else {
               await deps.github.deleteReviewComment(ref, r.id);
             }
@@ -1829,14 +1979,18 @@ export async function runReview(
 
   let posted: PostedReview;
   try {
-    posted = await deps.github.postReview(ref, submission);
+    const body = submission;
+    posted = await clocked(metrics, "post", () => deps.github.postReview(ref, body));
   } catch (err) {
     // One anchor the host will not take (a line that moved, a range it reads
     // differently) rejects the WHOLE review on GitHub: a 422 and nothing on the
     // page. Post the same review with every finding in the body instead. A
     // review without inline comments is a worse review; no review at all is
     // the failure this exists to prevent.
-    if (submission.comments.length === 0) throw err;
+    //
+    // Only when the host REFUSED it. A timeout or a 502 may have landed, and
+    // posting again on top of it puts two reviews on the page.
+    if (submission.comments.length === 0 || /HTTP (?:401|403|404|429|5\d\d)|timed? ?out|aborted/i.test((err as Error).message)) throw err;
     log.error("the host refused the review's inline comments; posting every finding in the body", {
       ...base,
       inline: submission.comments.length,
@@ -1849,6 +2003,21 @@ export async function runReview(
     posted = await deps.github.postReview(ref, flat.submission);
   }
   await collapseSuperseded(deps, ref, posted, log);
+  // Lift our own earlier block when this review does not renew it. A later
+  // comment does not clear "changes requested" on any host, so an author who
+  // fixed everything got a green check and a merge button that stayed grey.
+  // Not when the record of open findings could not be read: then this review
+  // does not know that nothing is left.
+  if (!requestChanges && ledgerKnown && deps.github.capabilities.blockingReview) {
+    try {
+      for (const r of await deps.github.listOwnReviews(ref)) {
+        if (r.id === posted.id || r.state !== "CHANGES_REQUESTED") continue;
+        await deps.github.dismissReview(ref, r.id, "Addressed: the latest Cavix review no longer requests changes.");
+      }
+    } catch (err) {
+      log.info("could not lift an earlier changes-requested review (continuing)", { ...base, err: (err as Error).message });
+    }
+  }
   log.info("review posted", {
     ...base,
     review_id: posted.id,
@@ -1894,7 +2063,9 @@ export async function runReview(
   // cheap read of a timestamp.
   if (deps.indexGraph) {
     try {
-      await deps.indexGraph(ref, org);
+      // The target branch, not this pull request's head. See GraphIndexer.
+      const at = live?.baseSha || job.base_sha;
+      await deps.indexGraph(at ? { ...ref, headSha: at } : ref, org, deps.github);
     } catch (err) {
       log.info("could not refresh the org contract graph (continuing)", {
         ...base,
@@ -1913,7 +2084,7 @@ export async function runReview(
       // One extra call only when there is ingestion to do, and only after the
       // review is already posted.
       const meta = await deps.github.getPull(ref);
-      await deps.ingestCi(ref, org, meta.baseRef || "main");
+      await deps.ingestCi(ref, org, meta.baseRef || "main", deps.github);
     } catch (err) {
       log.info("could not refresh CI history (continuing)", { ...base, err: (err as Error).message });
     }
@@ -1949,7 +2120,8 @@ export async function runReview(
   let recorded = false;
   if (deps.recordReview) {
     try {
-      recorded = await deps.recordReview({
+      const record = deps.recordReview;
+      recorded = await clocked(metrics, "record", () => record({
         org,
         repo: job.repo,
         pr: job.pr_number,
@@ -1967,7 +2139,7 @@ export async function runReview(
         // the first moment the proof is complete and the last moment before the
         // review leaves this process.
         retention: attestation,
-      });
+      }));
     } catch (err) {
       metrics.stageFailed("record");
       log.error("could not record the review on the dashboard", {
@@ -1976,11 +2148,6 @@ export async function runReview(
       });
     }
   }
-
-  // The review is on the pull request. Release the slot so the next push can be
-  // reviewed straight away rather than waiting for this claim to age out.
-  if (heartbeat) clearInterval(heartbeat);
-  if (deps.runs) await deps.runs.finish(runRef, runId, "completed");
 
   // The review-level numbers, recorded once at the end so a review that threw
   // partway is counted as failed by the handler rather than as posted here.
@@ -2020,13 +2187,6 @@ export function stripCavixBlocks(body: string): string {
     .trim();
 }
 
-/**
- * Close every open finding on this pull request, for "@cavixcode resolve".
- *
- * The entries are marked dismissed rather than deleted, so the pull request
- * keeps its history and `reconcile` never re-opens them. Returns how many were
- * closed, so the reply states a number that was measured.
- */
 /**
  * "@cavixcode fix": apply the open findings' suggestions as one draft pull
  * request against this pull request's branch. Returns the reply to post.
@@ -2084,6 +2244,13 @@ async function openFix(
   }
 }
 
+/**
+ * Close every open finding on this pull request, for "@cavixcode resolve".
+ *
+ * The entries are marked dismissed rather than deleted, so the pull request
+ * keeps its history and `reconcile` never re-opens them. Returns how many were
+ * closed, so the reply states a number that was measured.
+ */
 async function clearLedger(
   deps: ReviewWorkflowDeps,
   ref: { org: string; repo: string; pr: number },
@@ -2111,11 +2278,12 @@ async function clearLedger(
  */
 async function shouldSkipAutomatic(
   deps: ReviewWorkflowDeps,
+  job: ReviewJob,
   ref: PullRef,
   org: string,
   log: WorkflowLogger,
 ): Promise<string> {
-  const config = deps.reviewConfig ? await deps.reviewConfig(org) : DEFAULT_REVIEW_CONFIG;
+  const { config } = await settingsFor(deps, job, ref, org, undefined);
 
   if (!config.autoReview) return "automatic reviews are off for this workspace";
 
@@ -2235,6 +2403,9 @@ async function runSummaryOnly(
  * the failure the heartbeat was added to end.
  */
 const MAX_HEARTBEATS = 240;
+
+/** Rules shown to a model per review. Past this it is documentation, not rules. */
+const MAX_RULE_CHARS = 16_000;
 
 /**
  * Tell somebody their command landed but has to wait.
@@ -2449,17 +2620,27 @@ export function clientFor(deps: ReviewWorkflowDeps, job: ReviewJob): ReviewPlatf
   return deps.platforms?.[want] ?? null;
 }
 
+/** The target branch's commit. A comment webhook carries none, so it is asked for. */
+async function baseShaOf(deps: ReviewWorkflowDeps, job: ReviewJob, ref: PullRef): Promise<string | undefined> {
+  if (job.base_sha) return job.base_sha;
+  try {
+    return (await deps.github.getPull(ref)).baseSha || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Wrap runReview as a WorkflowEngine handler (fire-and-forget per job). */
-export function makeReviewHandler(deps: ReviewWorkflowDeps): ReviewHandler {
-  const log = deps.logger ?? noopLogger;
-  const metrics = deps.metrics ?? NOOP_RECORDER;
+export function makeReviewHandler(shared: ReviewWorkflowDeps): ReviewHandler {
+  const log = shared.logger ?? noopLogger;
+  const metrics = shared.metrics ?? NOOP_RECORDER;
   return async (rawJob: ReviewJob) => {
     const job = rawJob;
     const ref = refFromJob(job);
 
     // Which host is this? Resolved before anything is fetched or posted, so a
     // job for a platform this deployment cannot talk to never reaches an API.
-    const client = clientFor(deps, job);
+    const client = clientFor(shared, job);
     if (!client) {
       // Nothing to say it on: without a client there is no way to comment on the
       // merge request either. The log is the only honest channel left.
@@ -2472,11 +2653,19 @@ export function makeReviewHandler(deps: ReviewWorkflowDeps): ReviewHandler {
       return;
     }
     // Every step below, and runReview itself, works through this one client.
-    deps = client === deps.github ? deps : { ...deps, github: client };
+    //
+    // A copy PER JOB. Assigning it back to the shared object looked harmless and
+    // was the worst bug in this file: one GitLab job made GitLab the default
+    // client for the life of the process, so every GitHub job after it found "no
+    // client for this platform" and was dropped, and two jobs running at once
+    // could each post through the other's host.
+    const deps: ReviewWorkflowDeps = client === shared.github ? shared : { ...shared, github: client };
 
     // Acknowledge FIRST, before the gate or any model call, so the person who
-    // typed the command sees 👀 within seconds.
-    await react(deps, job, ref, "eyes");
+    // typed the command sees 👀 within seconds. On other hosts the gate has to
+    // answer first: it names the workspace whose token the reaction needs.
+    const ackEarly = client.platform === "github";
+    if (ackEarly) await react(deps, job, ref, "eyes");
 
     let org: string | undefined;
     if (deps.gate) {
@@ -2487,6 +2676,7 @@ export function makeReviewHandler(deps: ReviewWorkflowDeps): ReviewHandler {
       // had nothing to do with it.
       const decision = await deps.gate(job.repo, job.pr_number);
       org = decision.org;
+      if (org) ref.workspace = org;
       if (!decision.enabled) {
         metrics.review("skipped");
         log.info("skipped by the gate", {
@@ -2535,6 +2725,8 @@ export function makeReviewHandler(deps: ReviewWorkflowDeps): ReviewHandler {
       }
     }
 
+    if (!ackEarly) await react(deps, job, ref, "eyes");
+
     // May this person tell Cavix what to do?
     //
     // On GitHub the edge already decided, from the association GitHub sends, and
@@ -2567,6 +2759,16 @@ export function makeReviewHandler(deps: ReviewWorkflowDeps): ReviewHandler {
       }
     }
 
+    if (isCommandJob(job)) {
+      const { repo } = await settingsFor(deps, job, ref, org ?? job.org, await baseShaOf(deps, job, ref));
+      if (repo.commandsEnabled === false) {
+        log.info("command refused: this repository's settings file turns commands off", { repo: job.repo, pr: job.pr_number });
+        await react(deps, job, ref, "+1");
+        await say(deps, job, ref, "**Commands are switched off for this repository** by `commands.enabled: false` in its `.cavix.yaml`.");
+        return;
+      }
+    }
+
     // What did this trigger actually ask for? Seven of the eight commands are
     // repository operations that must never reach a model, and until this
     // dispatch existed every one of them ran a full, billable review: typing
@@ -2577,7 +2779,18 @@ export function makeReviewHandler(deps: ReviewWorkflowDeps): ReviewHandler {
         github: deps.github,
         say: (body) => say(deps, job, ref, body),
         logger: log,
-        ...(deps.answer ? { ask: (q: string) => deps.answer!(job, ref, org ?? job.org, q) } : {}),
+        ...(deps.answer
+          ? {
+              ask: async (q: string) => {
+                const orgId = org ?? job.org;
+                const { config } = await settingsFor(deps, job, ref, orgId, undefined);
+                // Filtered like a review's: an owner who excluded a directory
+                // excluded it from the model, not only from the findings.
+                const { diff } = filterDiff(await deps.github.fetchPullDiff(ref), config.pathFilters);
+                return deps.answer!(job, ref, orgId, q, { diff, tone: config.tone });
+              },
+            }
+          : {}),
         ...(deps.ledger
           ? {
               clearLedger: () =>
@@ -2604,7 +2817,7 @@ export function makeReviewHandler(deps: ReviewWorkflowDeps): ReviewHandler {
     // explicit "@cavixcode review" always runs: a human asking for a review by
     // name is a clearer signal than any default.
     if (isAutomatic(job)) {
-      const skip = await shouldSkipAutomatic(deps, ref, org ?? job.org, log);
+      const skip = await shouldSkipAutomatic(deps, job, ref, org ?? job.org, log);
       if (skip !== "") {
         log.info(`skipped: ${skip}`, { repo: job.repo, pr: job.pr_number });
         return;
@@ -2675,7 +2888,7 @@ export function makeReviewHandler(deps: ReviewWorkflowDeps): ReviewHandler {
         // Counted, not silent. Without this the throughput counter under-reports
         // every coalesced duplicate and every deferral, so a pull request that
         // stopped being reviewed looks identical to one nobody pushed to.
-        metrics.review("skipped");
+        if (!outcome.superseded) metrics.review("skipped");
         log.info("job skipped", { repo: job.repo, pr: job.pr_number, why: outcome.skipped });
         return;
       }
@@ -2882,6 +3095,16 @@ function explain(message: string): string {
   }
   if (/returned no content/i.test(message)) {
     return "The model returned nothing, usually a safety filter on the diff. Try `@cavixcode review` again, or switch model under **AI & BYOK**.";
+  }
+  if (/declined this request/i.test(message)) {
+    return (
+      "**The model declined to read this change**, so Cavix has not reported a result. Providers screen requests, " +
+      "and a diff about security, authentication or exploits can trip that. Pick another model under **AI & BYOK**, " +
+      "then comment `@cavixcode review` again."
+    );
+  }
+  if (/whole output budget/i.test(message)) {
+    return "The model ran out of room before it wrote an answer, usually because the pull request is very large. Split it, or pick a model with a larger output limit under **AI & BYOK**.";
   }
   if (/declined to review/i.test(message)) {
     // Reported honestly instead of being dressed up as a clean pass. A refusal

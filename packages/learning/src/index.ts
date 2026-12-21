@@ -4,4 +4,5 @@ export {
   type CategoryCalibration,
   type OrgCalibration,
   type CalibrateOptions,
+  type VerifyPolicy,
 } from "./calibrate.ts";

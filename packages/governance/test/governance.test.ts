@@ -85,3 +85,26 @@ test("saml: wrong audience / expired / replay are rejected", () => {
   verifySamlAssertion(xml, cfg, { seenAssertionIds: seen });
   assert.throws(() => verifySamlAssertion(xml, cfg, { seenAssertionIds: seen }), /replay/);
 });
+
+test("saml: identity smuggled inside the unsigned Signature element is ignored", () => {
+  // The signature still verifies, because the element it lives in is stripped
+  // before verifying. The attacker holds one valid assertion of their own.
+  const injected =
+    "<saml:Object><saml:NameID>ceo@corp</saml:NameID>" +
+    '<saml:Attribute Name="groups"><saml:AttributeValue>cavix-owners</saml:AttributeValue></saml:Attribute></saml:Object></ds:Signature>';
+  const xml = makeAssertion().replace("</ds:Signature>", injected);
+  const id = verifySamlAssertion(xml, cfg);
+  assert.equal(id.nameId, "alice@corp");
+  assert.deepEqual(id.groups, ["cavix-admins"]);
+});
+
+test("scim: offboarding removes access, and a rename retires the old name", () => {
+  const store = new IdentityStore({ admins: "admin" });
+  const u = store.provisionUser({ userName: "a@corp", externalId: "e", groups: ["admins"] });
+  store.provisionUser({ userName: "b@corp", externalId: "e" });
+  assert.equal(store.findByUserName("a@corp"), undefined);
+  assert.equal(store.findByUserName("b@corp")?.id, u.id);
+  store.deactivateUser(u.id);
+  assert.equal(store.effectiveRoleFor(u.id), null);
+  assert.equal(can(store.effectiveRoleFor(u.id), "review:read"), false);
+});

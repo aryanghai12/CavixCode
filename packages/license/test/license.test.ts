@@ -55,3 +55,10 @@ test("seat limit enforcement", () => {
   assert.equal(seatsAvailable(lic, 10), true);
   assert.equal(seatsAvailable(lic, 11), false);
 });
+
+test("an unreadable expiry is not an unlimited license, and garbage is not a crash", () => {
+  const { publicKeyPem, privateKeyPem } = generateLicenseKeypair();
+  const payload = { licenseId: "x", licensee: "x", plan: "p", seats: 1, features: [], issuedAt: "2026-01-01", notBefore: "2026-01-01", notAfter: "soon" };
+  assert.deepEqual(verifyLicense(issueLicense(payload, privateKeyPem), publicKeyPem).reasons, ["license expired"]);
+  assert.equal(verifyLicense({} as never, publicKeyPem).valid, false);
+});

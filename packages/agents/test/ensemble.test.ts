@@ -105,3 +105,15 @@ test("parseAgentReply: malformed reply abstains rather than throwing", () => {
   assert.equal(parseAgentReply("not json", spec).abstained, true);
   assert.equal(parseAgentReply('{"abstain":true,"findings":[]}', spec).abstained, true);
 });
+
+test("a reply cut off before its first finding is a failure, not a clean result", async () => {
+  const run = async (text: string) => {
+    const gateway = new Gateway({ providers: new Map([["fake", new FakeProvider(() => text)]]), config: { orgs: { o: { provider: "fake", apiKey: "k", model: "m" } } } });
+    return new AgentEnsemble({ gateway, agents: [AGENTS[0]] }).run({ org: "o", title: "t", diff: "", contextPrompt: "" });
+  };
+  assert.deepEqual((await run('{"findings":[{"path":"a.ts","li')).failedAgents, ["correctness"]);
+  assert.deepEqual((await run("No issues found.")).abstainedAgents, ["correctness"]);
+  // One malformed object does not take the readable ones down with it.
+  const r = await run('{"findings":[{"path":"a.ts","line":1,"title":"real","body":"b"},{"path":"a.ts","line":2,"title":"bad \\q"}]}');
+  assert.deepEqual(r.findings.map((f) => f.title), ["real"]);
+});

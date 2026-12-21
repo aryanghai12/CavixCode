@@ -15,14 +15,19 @@ export interface GraphStoreOptions {
   fetchImpl?: typeof fetch;
 }
 
-const EMPTY = { graph: null as unknown, indexedAt: {} as Record<string, string> };
+interface Loaded {
+  graph: unknown;
+  indexedAt: Record<string, string>;
+  unavailable?: boolean;
+}
+const EMPTY: Loaded = { graph: null, indexedAt: {}, unavailable: true };
 
 export function makeGraphStore(opts: GraphStoreOptions): GraphStore {
   const base = opts.url.replace(/\/$/, "");
   const doFetch = opts.fetchImpl ?? fetch;
   const cacheMs = opts.cacheMs ?? 60_000;
   const timeoutMs = opts.timeoutMs ?? 8_000;
-  const cache = new Map<string, { at: number; value: typeof EMPTY }>();
+  const cache = new Map<string, { at: number; value: Loaded }>();
 
   const call = async (path: string, init: RequestInit): Promise<unknown> => {
     const abort = new AbortController();
@@ -45,8 +50,8 @@ export function makeGraphStore(opts: GraphStoreOptions): GraphStore {
       const hit = cache.get(org);
       if (hit && Date.now() - hit.at < cacheMs) return hit.value;
       try {
-        const body = (await call(`/api/internal/orgs/${encodeURIComponent(org)}/graph`, {})) as typeof EMPTY;
-        const value = { graph: body?.graph ?? null, indexedAt: body?.indexedAt ?? {} };
+        const body = (await call(`/api/internal/orgs/${encodeURIComponent(org)}/graph`, {})) as Partial<Loaded> | null;
+        const value: Loaded = { graph: body?.graph ?? null, indexedAt: body?.indexedAt ?? {} };
         cache.set(org, { at: Date.now(), value });
         return value;
       } catch (err) {

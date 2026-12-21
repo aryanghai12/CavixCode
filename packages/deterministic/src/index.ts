@@ -7,6 +7,7 @@ export {
   isAvailable,
   parseSarif,
   parseSemgrep,
+  relativeTo,
   type ToolSpec,
   type ToolFormat,
 } from "./tools.ts";

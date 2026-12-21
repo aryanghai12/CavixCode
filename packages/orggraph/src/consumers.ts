@@ -63,7 +63,8 @@ function grpcRefs(file: string, line: string, ln: number, out: ConsumerRef[]): v
 
 function importRefs(file: string, line: string, ln: number, out: ConsumerRef[]): void {
   let mod: string | null = null;
-  let m = /^\s*import\s+(?:[^"']*\s+from\s+)?["']([^"']+)["']/.exec(line);
+  // Also re-exports, and the closing line of an import list broken over several.
+  let m = /^\s*(?:import\s+(?:[^"']*\s+from\s+)?|export\s+[^"'=]*\s+from\s+|\}\s*from\s+)["']([^"']+)["']/.exec(line);
   if (m) mod = m[1];
   if (!mod) {
     m = /\brequire\(\s*["']([^"']+)["']\s*\)/.exec(line);

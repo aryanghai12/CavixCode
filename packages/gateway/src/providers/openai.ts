@@ -1,4 +1,5 @@
 import type { LLMProvider, LLMRequest, LLMResponse, ModelInfo } from "../provider.ts";
+import { DEFAULT_TIMEOUT_MS, isOpenAIReasoningModel, THINKING_HEADROOM, truncate } from "./traits.ts";
 
 // OpenAIProvider calls the Chat Completions API directly over fetch. The wire
 // format is the same one SelfHostedProvider speaks (vLLM/Ollama/TGI all emulate
@@ -19,7 +20,7 @@ export interface OpenAIOptions {
 interface ChatResponse {
   id?: string;
   model?: string;
-  choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+  choices?: Array<{ message?: { content?: string | null; refusal?: string | null }; finish_reason?: string }>;
   usage?: { prompt_tokens?: number; completion_tokens?: number };
 }
 
@@ -28,7 +29,7 @@ interface ChatResponse {
  * `max_completion_tokens`. Sending the wrong one is a hard 400, so pick by model.
  */
 export function tokenBudgetField(model: string): "max_tokens" | "max_completion_tokens" {
-  return /^(gpt-5|o\d)/i.test(model) ? "max_completion_tokens" : "max_tokens";
+  return isOpenAIReasoningModel(model) ? "max_completion_tokens" : "max_tokens";
 }
 
 export class OpenAIProvider implements LLMProvider {
@@ -40,7 +41,7 @@ export class OpenAIProvider implements LLMProvider {
 
   constructor(opts: OpenAIOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/$/, "");
-    this.timeoutMs = opts.timeoutMs ?? 120_000;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.organization = opts.organization;
   }
@@ -55,6 +56,7 @@ export class OpenAIProvider implements LLMProvider {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
     try {
+      const reasoning = isOpenAIReasoningModel(req.model);
       const headers: Record<string, string> = {
         "content-type": "application/json",
         authorization: `Bearer ${apiKey}`,
@@ -70,8 +72,10 @@ export class OpenAIProvider implements LLMProvider {
             ...(req.system ? [{ role: "system", content: req.system }] : []),
             ...req.messages.map((m) => ({ role: m.role, content: m.content })),
           ],
-          [tokenBudgetField(req.model)]: req.maxTokens,
-          temperature: req.temperature ?? 0,
+          [tokenBudgetField(req.model)]: req.maxTokens + (reasoning ? THINKING_HEADROOM : 0),
+          // The reasoning families accept only their default temperature, and
+          // answer an explicit 0 with a 400.
+          ...(reasoning ? {} : { temperature: req.temperature ?? 0 }),
         }),
         signal: ctrl.signal,
       });
@@ -82,7 +86,16 @@ export class OpenAIProvider implements LLMProvider {
       }
 
       const data = (await res.json()) as ChatResponse;
-      const text = data.choices?.[0]?.message?.content ?? "";
+      const choice = data.choices?.[0];
+      const text = choice?.message?.content ?? "";
+      // Same rule as the other providers: a refusal or an exhausted budget is
+      // not an empty review.
+      if (text === "" && choice?.message?.refusal) {
+        throw new Error("openai: the model declined this request");
+      }
+      if (text === "" && choice?.finish_reason && choice.finish_reason !== "stop") {
+        throw new Error(`openai: the model returned no content (${choice.finish_reason})`);
+      }
       return {
         text,
         model: data.model ?? req.model,
@@ -130,8 +143,4 @@ export async function listOpenAICompatibleModels(
 function isChatModel(id: string): boolean {
   if (/embedding|whisper|tts|dall-e|moderation|audio|realtime|image|transcribe/i.test(id)) return false;
   return /^(gpt|o\d|chatgpt)/i.test(id) || !/^(text-|davinci|babbage|curie|ada)/i.test(id);
-}
-
-function truncate(s: string, n: number): string {
-  return s.length > n ? s.slice(0, n) + "…" : s;
 }

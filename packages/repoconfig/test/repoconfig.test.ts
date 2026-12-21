@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadRepoConfig, shouldReviewPath, isAgentEnabled, matchGlob, parseSimpleYaml, DEFAULT_CONFIG } from "@cavix/repoconfig";
+import { loadRepoConfig, readRepoOverrides, shouldReviewPath, isAgentEnabled, matchGlob, parseSimpleYaml, DEFAULT_CONFIG } from "@cavix/repoconfig";
 
 const YAML = `# team config
 autoReview: false
@@ -68,4 +68,21 @@ test("matchGlob basics", () => {
   assert.equal(matchGlob("src/a/b.ts", "src/**"), true);
   assert.equal(matchGlob("src/a.ts", "src/*.ts"), true);
   assert.equal(matchGlob("src/a/b.ts", "src/*.ts"), false); // * doesn't cross /
+});
+
+test("parseSimpleYaml: the YAML people actually write", () => {
+  assert.deepEqual(
+    parseSimpleYaml('---\nautoReview: false  # migrating\nfailOn: [critical, "high"]\npathFilters:\n  exclude:\n  - "docs/**"\n  - gen/#x/**\nagents:\n    disabled: []\n'),
+    { autoReview: false, failOn: ["critical", "high"], pathFilters: { exclude: ["docs/**", "gen/#x/**"] }, agents: { disabled: [] } },
+  );
+});
+
+test("readRepoOverrides: only what the file says, and a typo is a warning rather than a setting", () => {
+  const read = (content: string) => readRepoOverrides([{ path: ".cavix.yaml", content }]);
+  assert.deepEqual(read("tone: chill\nfailOn: [critical, high]\nagents:\n  disabled: [standards]\n").overrides, {
+    tone: "chill", failOn: ["critical", "high"], disabledAgents: ["standards"],
+  });
+  const bad = read("autoReview: maybe\nfailOn: [critcal]\n");
+  assert.deepEqual(bad.overrides, {});
+  assert.equal(bad.warnings.length, 2);
 });

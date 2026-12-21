@@ -59,7 +59,8 @@ export class RegressionPredictor {
         const worse = baseline.higherIsBetter ? observed < baseline.mean * (1 - thr) : observed > baseline.mean * (1 + thr);
         const significant = baseline.higherIsBetter ? observed < baseline.mean - sigma * baseline.stddev : observed > baseline.mean + sigma * baseline.stddev;
         if (worse && significant) {
-          const deltaPct = ((observed - baseline.mean) / baseline.mean) * 100;
+          // A baseline of zero has no percentage; anything above it is new cost.
+          const deltaPct = baseline.mean === 0 ? 100 : ((observed - baseline.mean) / Math.abs(baseline.mean)) * 100;
           out.push({
             benchmark: name,
             status: "regression",

@@ -56,9 +56,13 @@ export function verifyLicense(license: License, publicKeyPem: string, opts: { no
   }
   if (!signatureOk) reasons.push("invalid signature");
 
+  // Compared the way round that a date nobody can read FAILS. `now >= NaN` is
+  // false, so a license with a missing or mistyped expiry never expired.
   const now = (opts.now ?? new Date()).getTime();
-  if (now < Date.parse(license.payload.notBefore)) reasons.push("license not yet valid");
-  if (now >= Date.parse(license.payload.notAfter)) reasons.push("license expired");
+  const notBefore = Date.parse(license?.payload?.notBefore);
+  const notAfter = Date.parse(license?.payload?.notAfter);
+  if (!(now >= notBefore)) reasons.push("license not yet valid");
+  if (!(now < notAfter)) reasons.push("license expired");
 
   const valid = reasons.length === 0;
   return { valid, reasons, payload: valid ? license.payload : undefined };

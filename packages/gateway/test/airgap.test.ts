@@ -103,3 +103,25 @@ test("air-gapped gateway: inference reaches only the in-cluster model; cloud is 
   await assert.rejects(() => guardedFetch("https://github.com/repo"), EgressBlockedError);
   assert.deepEqual([...new Set(seen)], ["cavix-model.cavix.svc.cluster.local"], "no external host ever contacted");
 });
+
+test("a Request object keeps its method and body through the guard", async () => {
+  const seen: Array<{ method?: string; body: string }> = [];
+  const impl = (async (_u: unknown, init?: RequestInit) => {
+    seen.push({ method: init?.method, body: await new Response(init?.body).text() });
+    return new Response("ok");
+  }) as unknown as typeof fetch;
+  await createGuardedFetch({ allowedHosts: [] }, impl)(new Request("http://localhost/x", { method: "POST", body: "payload" }));
+  assert.deepEqual(seen, [{ method: "POST", body: "payload" }]);
+});
+
+test("a redirect to another allowed host does not carry the first host's credentials", async () => {
+  const seen: Headers[] = [];
+  const impl = (async (u: unknown, init?: RequestInit) => {
+    seen.push(new Headers(init?.headers));
+    return String(u).includes("a.svc") ? new Response(null, { status: 307, headers: { location: "http://b.svc/" } }) : new Response("ok");
+  }) as unknown as typeof fetch;
+  await createGuardedFetch({ allowedHosts: [] }, impl)("http://a.svc/", { headers: { authorization: "Bearer k", "x-keep": "1" } });
+  assert.equal(seen[0].get("authorization"), "Bearer k");
+  assert.equal(seen[1].get("authorization"), null);
+  assert.equal(seen[1].get("x-keep"), "1");
+});

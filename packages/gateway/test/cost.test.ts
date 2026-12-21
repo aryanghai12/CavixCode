@@ -27,3 +27,12 @@ test("computeCostUsd: custom pricing overrides defaults (config over hardcode)",
   );
   assert.equal(c, 2.4);
 });
+
+// OpenAI answers a request for "gpt-4o" as "gpt-4o-2024-08-06". An exact lookup
+// recorded every one of those calls as free.
+test("computeCostUsd: a dated snapshot is priced as the model it is", () => {
+  const u = { inputTokens: 1_000_000, outputTokens: 0 };
+  assert.equal(computeCostUsd("gpt-4o-2024-08-06", u), 2.5);
+  assert.equal(computeCostUsd("claude-haiku-4-5-20251001", u), 1);
+  assert.equal(computeCostUsd("constructor", u), 0);
+});
