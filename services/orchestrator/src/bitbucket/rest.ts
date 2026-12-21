@@ -112,7 +112,7 @@ export class RestBitbucketClient implements ReviewPlatform {
 
   constructor(opts: RestBitbucketOptions) {
     this.tokens = opts.tokens;
-    this.api = (opts.baseUrl ?? "https://api.bitbucket.org/2.0").replace(/\/$/, "");
+    this.api = (opts.baseUrl || "https://api.bitbucket.org/2.0").replace(/\/$/, "");
     this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);
     this.logger = opts.logger;
   }

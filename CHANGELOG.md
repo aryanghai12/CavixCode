@@ -5,6 +5,71 @@ All notable changes to Cavix are recorded here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed: a full audit of every file (December 2026)
+
+Every file was read, and every claim the product makes was checked against what
+the code does. The ones that mattered most:
+
+**Reviews**
+- **Newer models rejected every request.** `temperature` is refused by current
+  Claude and GPT models and was always sent. It is now left out for them, and
+  thinking gets room on top of the answer instead of eating it.
+- **One GitLab job stopped every GitHub review after it.** The handler edited the
+  dependencies it shares with every other job. Each job now has its own copy.
+- **"Verified" could mean the test never ran.** A missing toolchain, a broken
+  import or a timeout exits non-zero, which read as "bug reproduced". Those are
+  now `INCONCLUSIVE`.
+- **`.cavix.yaml` was parsed and never used.** It now overrides the dashboard for
+  its repository, read from the base branch.
+- Rules files reach the reviewers and the judge; nested GitLab groups and Azure
+  projects get a review slot; a repository name that exists on two hosts is two
+  repositories; renamed repositories keep being reviewed.
+
+**Webhooks**
+- **The edge never reconnected to Redis.** One dropped connection and every
+  webhook failed until somebody restarted it.
+- **A job that failed to queue was remembered as done**, so the redelivery meant
+  to save it was dropped as a duplicate.
+- **Bitbucket Data Center events were not received at all**, though the client
+  for it existed.
+- Installation events with numeric timestamps parse; the change that wakes a
+  sleeping dashboard survives waking it; `@cavix-labs`, quoted replies and
+  Cavix's own comments are not commands.
+
+**The dashboard**
+- **Workspaces were open.** Creating one, listing its repositories, and reading a
+  finding needed no sign-in, and typing an existing workspace's name at sign-up
+  joined it. Joining now takes an **invite link** from the Team page, and people
+  can be removed.
+- **Switching a repository on now asks GitHub** whether that person can reach it.
+- Roles are read on every request rather than from a 30-day cookie. Members view,
+  reviewers decide findings, owners and admins change settings.
+- GitHub accounts are matched by id; a password account whose address GitHub later
+  proves belongs to somebody else loses its password; sign-in attempts are
+  throttled; no inline script, and a content security policy to keep it so.
+- Accounts with more than 100 repositories see all of them.
+- The Sample review page shows the layout Cavix posts today.
+
+**Enterprise**
+- **SAML signature wrapping.** A signed assertion could be accompanied by an
+  unsigned one that was read instead.
+- **Air-gapped mode is enforced.** `CAVIX_AIRGAPPED=true` only changed a label on
+  the dashboard. Both Node services now refuse every outbound request except to
+  the model, the dashboard and the code hosts you name.
+- **The Helm chart could not have worked**: no webhook service, no database, no
+  secrets, two replicas of a single-instance service, and a sandbox backend that
+  does not exist. Rebuilt, and rendered in CI in both modes.
+- The one-server installer no longer blanks GitLab, Bitbucket and model settings
+  when it is run a second time, and its backups can be copied off the machine.
+
+**Changed behaviour to know about**
+- `CAVIX_SESSION_SECRET` missing in production now means a random secret per
+  start, instead of the one published in this repository.
+- `CAVIX_REVIEW_CONCURRENCY` (default 3) limits reviews in flight.
+- A malformed `CAVIX_REDIS_URL` stops the edge from starting, instead of silently
+  queueing into memory.
+- A GitHub App needs two callback URLs: see SETUP_KEYS.md section 4b.
+
 ### Fixed: PR #5 got one bug three times and missed two; added `@cavixcode fix`
 
 The demo PR has five planted bugs. The review caught three, each proven in the

@@ -40,8 +40,6 @@ CAPACITY_RETRIES="${CAVIX_CAPACITY_RETRIES:-40}"
 
 command -v oci >/dev/null || die "No 'oci' command. This script is meant for the OCI Cloud Shell, where it is already installed and signed in."
 
-q() { oci "$@" --query "$QUERY" --raw-output 2>/dev/null || true; }
-
 # ── the compartment ─────────────────────────────────────────────────────────
 step "Account"
 
@@ -150,6 +148,14 @@ if [[ -n $EXISTING && $EXISTING != null ]]; then
   ok "already running — adopting it"
 else
   SHAPE="VM.Standard.A1.Flex"
+  SHAPE_ARGS=(--shape-config "{\"ocpus\":$OCPUS,\"memoryInGBs\":$MEM_GB}")
+  ASKING="${OCPUS} OCPU / ${MEM_GB}GB of Ampere A1"
+  if [[ -n ${CAVIX_SHAPE_FALLBACK:-} ]]; then
+    # The other always-free shape. Fixed size, so it takes no shape config.
+    SHAPE="VM.Standard.E2.1.Micro"
+    SHAPE_ARGS=()
+    ASKING="the free AMD micro shape (1 OCPU / 1GB)"
+  fi
   IMAGE_ID="$(oci compute image list -c "$C" \
     --operating-system "Canonical Ubuntu" --operating-system-version "24.04" \
     --shape "$SHAPE" --sort-by TIMECREATED --sort-order DESC \
@@ -158,7 +164,7 @@ else
   ok "image ${IMAGE_ID:0:28}…"
 
   echo
-  echo "    Asking for ${OCPUS} OCPU / ${MEM_GB}GB of Ampere A1 — the whole free allowance."
+  echo "    Asking for ${ASKING}."
   echo "    ${DIM}Ampere is popular enough that 'Out of host capacity' is normal rather than"
   echo "    exceptional. This retries every 60s; leave it running. Cloud Shell times out"
   echo "    after about 20 minutes idle, so keep the tab focused, or press a key now and"
@@ -172,7 +178,7 @@ else
       if OUT="$(oci compute instance launch -c "$C" \
           --availability-domain "$AD" \
           --shape "$SHAPE" \
-          --shape-config "{\"ocpus\":$OCPUS,\"memoryInGBs\":$MEM_GB}" \
+          ${SHAPE_ARGS[@]+"${SHAPE_ARGS[@]}"} \
           --image-id "$IMAGE_ID" \
           --subnet-id "$SUBNET_ID" \
           --assign-public-ip true \

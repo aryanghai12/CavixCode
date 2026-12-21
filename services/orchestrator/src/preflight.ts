@@ -24,6 +24,8 @@ export interface PreflightDeps {
   internalToken?: string;
   redisConfigured: boolean;
   providers: string[];
+  /** One in-cluster model, and no cloud provider by design. */
+  airgapped?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -107,7 +109,8 @@ export async function preflight(deps: PreflightDeps): Promise<CheckResult[]> {
   }
 
   // 4. Providers — every provider the dashboard offers must be registered here.
-  const offered = ["anthropic", "openai", "google"];
+  // Air-gapped, that is the operator's own model and nothing else.
+  const offered = deps.airgapped ? ["selfhosted"] : ["anthropic", "openai", "google"];
   const missing = offered.filter((p) => !deps.providers.includes(p));
   out.push({
     name: "llm-providers",
@@ -115,7 +118,9 @@ export async function preflight(deps: PreflightDeps): Promise<CheckResult[]> {
     required: true,
     detail: missing.length === 0
       ? `registered: ${deps.providers.filter((p) => p !== "fake").join(", ")}`
-      : `NOT registered: ${missing.join(", ")} — an org that picks one gets a failed review`,
+      : deps.airgapped
+        ? "no model: set CAVIX_SELFHOSTED_URL to your in-cluster endpoint"
+        : `NOT registered: ${missing.join(", ")} — an org that picks one gets a failed review`,
   });
 
   return out;

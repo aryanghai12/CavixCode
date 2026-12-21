@@ -232,6 +232,36 @@ CAVIX_WEBHOOK_SECRET="$(kept CAVIX_WEBHOOK_SECRET)"; : "${CAVIX_WEBHOOK_SECRET:=
 POSTGRES_PASSWORD="$(kept POSTGRES_PASSWORD)"; : "${POSTGRES_PASSWORD:=$(openssl rand -hex 24)}"
 REDIS_PASSWORD="$(kept REDIS_PASSWORD)";       : "${REDIS_PASSWORD:=$(openssl rand -hex 24)}"
 
+# Everything else keeps whatever is already in the file. This script promises it
+# is safe to run again, and it used to write these lines blank every time: a
+# second run switched GitLab and Bitbucket off and put the model back.
+keep() { local v; v="$(kept "$1")"; printf '%s=%s\n' "$1" "${v:-${2:-}}"; }
+SETTINGS="$(
+  keep CAVIX_BOT_HANDLE cavixcode,cavix
+  keep CAVIX_LLM_PROVIDER anthropic
+  keep CAVIX_LLM_MODEL claude-opus-5
+  keep CAVIX_SANDBOX_BACKEND local
+  keep CAVIX_NARROW_REREVIEWS false
+  keep CAVIX_REVIEW_CONCURRENCY 3
+  echo
+  keep CAVIX_GITLAB_WEBHOOK_SECRET
+  keep CAVIX_BITBUCKET_WEBHOOK_SECRET
+  keep CAVIX_AZURE_WEBHOOK_SECRET
+  keep CAVIX_GITLAB_URL
+  keep CAVIX_BITBUCKET_SERVER_URL
+  keep CAVIX_AZURE_URL
+)"
+# And anything somebody added by hand that this script has never heard of.
+KNOWN=" CAVIX_DOMAIN CAVIX_SESSION_SECRET CAVIX_SECRET_KEY CAVIX_INTERNAL_TOKEN CAVIX_WEBHOOK_SECRET POSTGRES_PASSWORD REDIS_PASSWORD CAVIX_ADMIN_EMAILS CAVIX_GITHUB_CLIENT_ID CAVIX_GITHUB_CLIENT_SECRET CAVIX_GITHUB_APP_SLUG CAVIX_APP_ID $(sed -n 's/=.*//p' <<<"$SETTINGS" | tr '\n' ' ')"
+EXTRA=""
+if [[ -f $ENV_FILE ]]; then
+  while IFS= read -r line; do
+    [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]] || continue
+    [[ $KNOWN == *" ${BASH_REMATCH[1]} "* ]] || EXTRA+="$line"$'\n'
+  done < "$ENV_FILE"
+  cp -p "$ENV_FILE" "$ENV_FILE.previous"
+fi
+
 umask 077
 cat > "$ENV_FILE" <<ENVEOF
 # Written by bootstrap.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ). Edit freely, then:
@@ -258,18 +288,8 @@ CAVIX_GITHUB_CLIENT_SECRET=$CAVIX_GITHUB_CLIENT_SECRET
 CAVIX_GITHUB_APP_SLUG=$CAVIX_GITHUB_APP_SLUG
 CAVIX_APP_ID=$CAVIX_APP_ID
 
-CAVIX_BOT_HANDLE=cavixcode,cavix
-CAVIX_LLM_PROVIDER=anthropic
-CAVIX_LLM_MODEL=claude-opus-5
-CAVIX_SANDBOX_BACKEND=local
-CAVIX_NARROW_REREVIEWS=false
-
-CAVIX_GITLAB_WEBHOOK_SECRET=
-CAVIX_BITBUCKET_WEBHOOK_SECRET=
-CAVIX_AZURE_WEBHOOK_SECRET=
-CAVIX_GITLAB_URL=
-CAVIX_BITBUCKET_SERVER_URL=
-CAVIX_AZURE_URL=
+$SETTINGS
+$EXTRA
 ENVEOF
 chmod 600 "$ENV_FILE"
 umask 022
@@ -382,14 +402,18 @@ step "Nightly backup"
 
 # Render's managed Postgres backed itself up. This one does not, and a single
 # box with no backup is a single box with a countdown on it.
-if sudo test -f /etc/cron.d/cavix-backup; then
+# Run as this user, not root. Root-owned files in a folder only root can open are
+# files you cannot copy off the machine, which is the one thing they are for.
+mkdir -p "$HERE/backups" && chmod 700 "$HERE/backups"
+if sudo test -f /etc/cron.d/cavix-backup && ! sudo grep -q ' root ' /etc/cron.d/cavix-backup; then
   ok "already scheduled"
 else
+  sudo chown -R "$USER" "$HERE/backups"
   sudo tee /etc/cron.d/cavix-backup >/dev/null <<CRONEOF
 # Nightly pg_dump of the Cavix database, kept 14 days. Written by bootstrap.sh.
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-17 3 * * * root $HERE/backup.sh >> /var/log/cavix-backup.log 2>&1
+17 3 * * * $USER $HERE/backup.sh >> $HERE/backups/backup.log 2>&1
 CRONEOF
   sudo chmod 0644 /etc/cron.d/cavix-backup
   ok "03:17 daily → $HERE/backups, 14 days kept"
@@ -402,8 +426,9 @@ $BOLD$GREEN━━━ running ━━━$RESET
 
   Site           ${BOLD}https://$CAVIX_DOMAIN$RESET
   Webhook URL    https://$CAVIX_DOMAIN/webhook
-  Callback URL   https://$CAVIX_DOMAIN/api/auth/github/callback
-  Setup URL      https://$CAVIX_DOMAIN/app
+  Callback URLs  https://$CAVIX_DOMAIN/api/github/setup
+                 https://$CAVIX_DOMAIN/api/auth/github/callback
+  Setup URL      https://$CAVIX_DOMAIN/api/github/setup
 
   Webhook secret ${BOLD}$CAVIX_WEBHOOK_SECRET$RESET
                  $DIM(paste into the GitHub App's webhook secret field)$RESET

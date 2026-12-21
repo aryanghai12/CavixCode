@@ -44,3 +44,50 @@ export function createAirgappedGateway(opts: AirgapGatewayOptions): AirgapGatewa
   });
   return { gateway, guardedFetch, policy };
 }
+
+/**
+ * The hosts a deployment may reach, read from its own configuration.
+ *
+ * Every host here is one an operator typed: the model, the control-plane, their
+ * own GitHub Enterprise, GitLab, Bitbucket or Azure DevOps Server. The public
+ * defaults are NOT added when a variable is unset, because "unset means
+ * gitlab.com" is exactly what an air-gapped install must not do.
+ */
+export function airgapPolicyFromEnv(env: Record<string, string | undefined> = process.env): EgressPolicy {
+  const hosts = new Set<string>();
+  for (const name of [
+    "CAVIX_SELFHOSTED_URL",
+    "CAVIX_CONTROL_PLANE_URL",
+    "CAVIX_GITHUB_API",
+    "CAVIX_GITLAB_URL",
+    "CAVIX_BITBUCKET_SERVER_URL",
+    "CAVIX_AZURE_URL",
+  ]) {
+    const value = env[name];
+    if (!value) continue;
+    try {
+      hosts.add(new URL(value).hostname);
+    } catch {
+      throw new Error(`${name} is not a URL`);
+    }
+  }
+  for (const h of (env.CAVIX_EGRESS_ALLOW ?? "").split(",")) if (h.trim()) hosts.add(h.trim());
+  return { allowedHosts: [...hosts] };
+}
+
+/**
+ * Put the guard in front of every request this process makes.
+ *
+ * `CAVIX_AIRGAPPED=true` is the switch, and null means it is off. The global
+ * `fetch` itself is replaced, before anything is constructed, rather than a
+ * guarded copy being handed to each client: a client added next year that
+ * reaches for `fetch` is then guarded too, instead of being the one that was
+ * forgotten. An allowlist naming a public host is the operator's own choice and
+ * is reported at startup, so it is a line in the log rather than a surprise.
+ */
+export function enforceAirgap(env: Record<string, string | undefined> = process.env): EgressPolicy | null {
+  if (env.CAVIX_AIRGAPPED !== "true") return null;
+  const policy = airgapPolicyFromEnv(env);
+  globalThis.fetch = createGuardedFetch(policy, globalThis.fetch);
+  return policy;
+}

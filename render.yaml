@@ -1,6 +1,6 @@
 # Cavix — FULL-PIPELINE deploy on Render (mostly free).
 #
-# This provisions the whole product:
+# This provisions the whole product except the database:
 #   • cavix              the website + dashboard (control-plane, Node)   [web, free]
 #   • cavix-edge         GitHub webhook receiver (Go)                     [web, free]
 #   • cavix-orchestrator the review engine (Node)                        [web, free]
@@ -29,7 +29,9 @@
 #      Subscribe the App to BOTH events: "Pull request" AND "Issue comment"
 #      (issue_comment is what delivers "@cavixcode review" — without it, commands
 #      never reach Cavix at all).
-#      Permissions: Pull requests = Read & write, Contents = Read, Metadata = Read.
+#      Permissions: Pull requests = Read & write, Checks = Read & write,
+#      Contents = Read & write ("@cavixcode fix" opens a branch; Read is enough
+#      without it), Issues = Read & write, Actions = Read, Metadata = Read.
 #   5. Sign in to the site, open Repositories, and toggle ON each repo you want
 #      reviewed. Cavix deliberately reviews nothing until you do.
 #
@@ -172,8 +174,9 @@ services:
       #   • Client ID + a generated client secret  → the two vars below (sign-in)
       #   • App name (slug)                          → CAVIX_GITHUB_APP_SLUG (install button)
       # In the GitHub App settings set:
-      #   • Callback URL = <this service URL>/api/auth/github/callback
-      #   • Setup URL    = <this service URL>/app        (Redirect on update: on)
+      #   • Callback URL = <this service URL>/api/github/setup, and a second one:
+      #                    <this service URL>/api/auth/github/callback
+      #   • Setup URL    = <this service URL>/api/github/setup  (Redirect on update: on)
       # Leave blank to disable GitHub sign-in (email/password still works).
       - key: CAVIX_GITHUB_CLIENT_ID
         sync: false
@@ -212,7 +215,7 @@ services:
       # unset and that host's deliveries are refused, which is the default.
       - key: CAVIX_GITLAB_WEBHOOK_SECRET     # GitLab project hook "Secret token"
         sync: false
-      - key: CAVIX_BITBUCKET_WEBHOOK_SECRET  # Bitbucket Cloud webhook secret (HMAC)
+      - key: CAVIX_BITBUCKET_WEBHOOK_SECRET  # Bitbucket webhook secret (HMAC), Cloud and Data Center
         sync: false
       # Azure DevOps service hooks SIGN NOTHING: the only credential they can
       # carry is HTTP Basic, so this is the PASSWORD half of it. Put anything in
@@ -293,6 +296,11 @@ services:
       # are carried by the ledger either way. Off unless you set it to "true".
       - key: CAVIX_NARROW_REREVIEWS
         value: "false"
+      # Pull requests reviewed at once. Each runs model calls and tests side by
+      # side, so on a 512MB box more than one is how the service runs out of
+      # memory in the middle of a review.
+      - key: CAVIX_REVIEW_CONCURRENCY
+        value: "1"
       # The other four hosts. Each needs no orchestrator secret: a workspace
       # pastes its access token in the dashboard under Integrations, and it is
       # held encrypted PER WORKSPACE rather than per deployment, because one

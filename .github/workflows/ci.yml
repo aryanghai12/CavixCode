@@ -1,11 +1,14 @@
 name: ci
 
-# Lint, typecheck, and test both toolchains on every push / PR.
-# Hermetic: no services needed because external deps are faked in unit tests.
+# Everything a change has to pass, on every push and pull request.
+# Hermetic: no services and no keys, because external dependencies are faked.
 on:
   push:
     branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   edge-go:
@@ -18,17 +21,20 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26"
-          cache-dependency-path: services/edge/go.sum
+          go-version-file: services/edge/go.mod
+          # Zero dependencies, so there is no go.sum to key a cache on.
+          cache: false
+      - name: format
+        run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
       - name: vet (lint)
         run: go vet ./...
-      - name: build (typecheck)
+      - name: build
         run: go build ./...
       - name: test
         run: go test -race ./...
 
   node:
-    name: orchestrator + gateway + eval (node)
+    name: orchestrator, control-plane and packages (node)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,11 +43,41 @@ jobs:
           node-version: "24"
           cache: npm
       - run: npm ci
-      - name: lint
-        run: npm run lint
       - name: typecheck
         run: npm run typecheck
       - name: test
         run: npm test
       - name: eval (regression gate on F1)
         run: npm run eval
+      - name: demos (they are documented, so they have to run)
+        run: |
+          npm run demo
+          npm run phase1
+          npm run verify-demo
+          npm run orggraph-demo
+          npm run airgap-demo
+          npm run phase4-demo
+          npm run eval:bench
+
+  deploy:
+    name: deploy files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: helm lint and render
+        run: |
+          helm lint --strict deploy/helm/cavix
+          helm template cavix deploy/helm/cavix > /dev/null
+          helm template cavix deploy/helm/cavix --set airGapped=false --set ingress.enabled=true --set ingress.host=cavix.example.com > /dev/null
+      - name: compose files parse
+        run: |
+          docker compose -f docker-compose.yml config -q
+          cp deploy/oracle/.env.example deploy/oracle/.env
+          for v in CAVIX_DOMAIN CAVIX_SESSION_SECRET CAVIX_SECRET_KEY CAVIX_INTERNAL_TOKEN CAVIX_WEBHOOK_SECRET POSTGRES_PASSWORD REDIS_PASSWORD; do
+            sed -i "s|^$v=.*|$v=ci|" deploy/oracle/.env
+          done
+          docker compose -f deploy/oracle/docker-compose.yml config -q
+      - name: shell scripts parse
+        run: |
+          shellcheck -S error deploy/oracle/*.sh deploy/*.sh

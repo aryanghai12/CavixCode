@@ -68,7 +68,7 @@ export class BullMqEngine implements WorkflowEngine {
 
   private get queueName(): string {
     // BullMQ forbids ':' in queue names (it uses ':' internally for Redis keys).
-    return (this.opts.queueName ?? process.env.CAVIX_QUEUE_NAME ?? "cavix-reviews").replace(/:/g, "-");
+    return (this.opts.queueName || process.env.CAVIX_QUEUE_NAME || "cavix-reviews").replace(/:/g, "-");
   }
 
   registerWorker(handler: ReviewHandler): void {
@@ -92,15 +92,32 @@ export class BullMqEngine implements WorkflowEngine {
     );
     // Without a listener a dropped Redis connection is an unhandled 'error' and
     // takes the process down instead of being retried.
-    this.worker.on?.("error", (err) => this.logger.error("bullmq worker error", { err: err.message }));
+    this.worker.on?.("error", this.reporter("bullmq worker error"));
     this.logger.info("bullmq worker started", { queue: this.queueName, concurrency: Math.max(1, this.opts.concurrency ?? 3) });
+  }
+
+  /**
+   * Log a connection error, once per message per half minute.
+   *
+   * The client reconnects several times a second and reports each attempt, so an
+   * hour of Redis being away buried everything else in the log.
+   */
+  private reporter(msg: string): (err: Error) => void {
+    let last = "";
+    let at = 0;
+    return (err) => {
+      if (err.message === last && Date.now() - at < 30_000) return;
+      last = err.message;
+      at = Date.now();
+      this.logger.error(msg, { err: err.message });
+    };
   }
 
   async submit(job: ReviewJob): Promise<SubmitResult> {
     if (!this.queue) {
       const { Queue } = await this.lib();
       this.queue = new Queue(this.queueName, { connection: this.opts.connection });
-      this.queue.on?.("error", (err) => this.logger.error("bullmq queue error", { err: err.message }));
+      this.queue.on?.("error", this.reporter("bullmq queue error"));
     }
     const added = await this.queue.add("review", job, {
       attempts: (this.opts.retries ?? 2) + 1,

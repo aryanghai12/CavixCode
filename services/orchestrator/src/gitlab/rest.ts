@@ -134,7 +134,7 @@ export class RestGitLabClient implements ReviewPlatform {
 
   constructor(opts: RestGitLabOptions) {
     this.tokens = opts.tokens;
-    this.root = (opts.baseUrl ?? "https://gitlab.com").replace(/\/$/, "");
+    this.root = (opts.baseUrl || "https://gitlab.com").replace(/\/$/, "");
     this.api = `${this.root}/api/v4`;
     this.webUrl = this.root;
     this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);

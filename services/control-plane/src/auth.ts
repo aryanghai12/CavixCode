@@ -83,7 +83,7 @@ export function verifySession(token: string | undefined): SessionPayload | null 
 function secureFlag(): string {
   if (process.env.CAVIX_SECURE_COOKIES === "true") return "; Secure";
   if (process.env.CAVIX_SECURE_COOKIES === "false") return "";
-  return (process.env.CAVIX_PUBLIC_URL ?? process.env.RENDER_EXTERNAL_URL ?? "").startsWith("https") ? "; Secure" : "";
+  return (process.env.CAVIX_PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").startsWith("https") ? "; Secure" : "";
 }
 
 /** The Set-Cookie header value that establishes a session. */
@@ -110,7 +110,7 @@ export function sessionFromRequest(req: http.IncomingMessage): SessionPayload | 
 
 /** Whether an address is named in `CAVIX_ADMIN_EMAILS`. */
 export function isReservedAdminEmail(email: string): boolean {
-  const configured = (process.env.CAVIX_ADMIN_EMAILS ?? "").split(",").map((e) => e.trim().toLowerCase());
+  const configured = (process.env.CAVIX_ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase());
   return email.trim() !== "" && configured.includes(email.trim().toLowerCase());
 }
 

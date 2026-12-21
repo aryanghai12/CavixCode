@@ -1,9 +1,10 @@
 {{- if .Values.airGapped }}
 # ── THE AIR-GAP PROOF ────────────────────────────────────────────────────────
 # Default-deny ALL egress for every Cavix pod. With this applied, no component can
-# open a connection to the internet — model inference, SCM, and analysis all stay
-# in-cluster. The only egress allowed is DNS and the explicit in-cluster services
-# below. There is deliberately NO rule permitting 0.0.0.0/0.
+# open a connection to the internet: model inference and analysis stay in the
+# cluster. The only egress allowed is DNS, the in-cluster services below, and the
+# code hosts you name in scm.egressCidrs. There is deliberately NO rule permitting
+# 0.0.0.0/0, and the chart refuses to render one.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -18,7 +19,7 @@ spec:
   egress: []   # deny everything not explicitly allowed below
 ---
 # Allow only: cluster DNS, the in-cluster model, Postgres, Redis, and traffic to
-# other Cavix pods in this namespace. No external CIDR appears anywhere.
+# other Cavix pods in this namespace.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -48,9 +49,33 @@ spec:
         - { protocol: TCP, port: {{ .Values.postgres.port }} }
         - { protocol: TCP, port: {{ .Values.redis.port }} }
         - { protocol: TCP, port: {{ .Values.controlPlane.port }} }
+{{- if .Values.scm.egressCidrs }}
+---
+# Your own code host, and only from the pod that posts reviews.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cavix-allow-scm-egress
+  labels:
+    {{- include "cavix.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: orchestrator, app.kubernetes.io/part-of: cavix }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        {{- range .Values.scm.egressCidrs }}
+        {{- if hasSuffix "/0" . }}{{ fail "scm.egressCidrs may not contain a /0: that is the whole internet, and airGapped is true" }}{{ end }}
+        - ipBlock: { cidr: {{ . | quote }} }
+        {{- end }}
+      ports:
+        {{- range .Values.scm.ports }}
+        - { protocol: TCP, port: {{ . }} }
+        {{- end }}
 {{- end }}
 ---
-# Ingress is also default-deny; the webhook ingress is opened explicitly elsewhere.
+{{- end }}
+# Ingress is default-deny too: pods of this release may talk to each other.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -65,3 +90,23 @@ spec:
   ingress:
     - from:
         - podSelector: {}
+{{- if .Values.ingress.enabled }}
+---
+# And the ingress controller may reach the two that face people.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cavix-allow-ingress-controller
+  labels:
+    {{- include "cavix.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/part-of: cavix }
+    matchExpressions:
+      - { key: app.kubernetes.io/name, operator: In, values: [edge, control-plane] }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ .Values.ingress.controllerNamespace }} }
+{{- end }}

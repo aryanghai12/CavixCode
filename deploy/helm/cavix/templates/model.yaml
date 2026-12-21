@@ -1,4 +1,4 @@
-{{- if and .Values.model.enabled .Values.airGapped }}
+{{- if and .Values.model.enabled .Values.airGapped (not .Values.model.url) }}
 # The in-cluster, self-hosted open model (OpenAI-compatible API). In air-gapped
 # mode this is the ONLY LLM Cavix can reach. It has no egress itself.
 apiVersion: apps/v1
@@ -10,19 +10,40 @@ metadata:
     {{- include "cavix.labels" . | nindent 4 }}
 spec:
   replicas: 1
+  # One GPU cannot be held by the old pod and the new one at once.
+  strategy: { type: Recreate }
   selector:
     matchLabels: { app.kubernetes.io/name: model, app.kubernetes.io/part-of: cavix }
   template:
     metadata:
       labels: { app.kubernetes.io/name: model, app.kubernetes.io/part-of: cavix }
     spec:
-      imagePullSecrets: [{ name: {{ .Values.image.pullSecret }} }]
+      {{- include "cavix.pullSecrets" . | nindent 6 }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ .Values.model.runAsUser }}
+        fsGroup: {{ .Values.model.runAsUser }}
+        seccompProfile: { type: {{ .Values.podSecurity.seccompProfile }} }
       containers:
         - name: model
-          image: {{ .Values.model.image }}:{{ .Values.image.tag }}
+          image: {{ .Values.model.image | default (printf "%s/model-runtime:%s" .Values.image.registry .Values.image.tag) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["--model", {{ .Values.model.servedModel | quote }}, "--port", {{ .Values.model.port | quote }}]
+          securityContext:
+            {{- include "cavix.securityContext" . | nindent 12 }}
+          env:
+            - { name: HOME, value: /tmp }
           ports: [{ containerPort: {{ .Values.model.port }} }]
           resources: {{- toYaml .Values.model.resources | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            # Model servers pass tensors between processes through shared memory,
+            # and the 64MB a container gets by default is not enough to start.
+            - { name: shm, mountPath: /dev/shm }
+      volumes:
+        - { name: tmp, emptyDir: {} }
+        - { name: shm, emptyDir: { medium: Memory } }
 ---
 apiVersion: v1
 kind: Service

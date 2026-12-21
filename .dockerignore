@@ -8,7 +8,7 @@ node_modules
 .data
 coverage
 services/edge/bin
-deploy/oracle/.env
+deploy/oracle/.env*
 deploy/oracle/secrets
 deploy/oracle/backups
 *.pem

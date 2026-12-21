@@ -6,7 +6,7 @@ Cavix is a bot you install on your GitHub organisation. When someone opens a pul
 request, it reads the change, works out what could go wrong, and then does the
 part most review tools skip: it runs the code in a locked-down sandbox to check
 whether the bug it thinks it found is actually real. Anything it cannot reproduce
-never gets posted. What lands on your pull request is a review with receipts.
+never gets posted as a fact. What lands on your pull request is a review with receipts.
 
 It runs on your own servers if you want it to (including with no internet access
 at all), and uses your own AI provider key so your code never touches ours.
@@ -41,11 +41,15 @@ just because a model was confident about it.
 For a suspected bug, Cavix writes a test that fails only if the bug is real,
 runs it in the sandbox, applies its suggested fix and runs it again. For a
 suspected security hole, it writes a proof-of-concept exploit and tries it. If
-the bug does not reproduce, the finding is thrown away and the review says how
-many were thrown away. If it does reproduce, the transcript goes on the comment
-so you can check the work yourself.
+the code turns out to be right, the finding is thrown away and the review says
+how many were thrown away. If the bug does reproduce, the transcript goes on the
+comment so you can check the work yourself, and the comment is marked
+**Verified**.
 
-That is the whole pitch. Fewer comments, all of them true.
+Not everything can be run: a sandbox without the project's toolchain proves
+nothing either way. Those findings are posted without the mark, never with it.
+
+That is the whole pitch. Fewer comments, and the ones that claim proof have it.
 
 ---
 
@@ -62,13 +66,12 @@ what it found, then closes with the outcome:
 
 ```
 Cavix Review   in progress   Reviewing this pull request
-Cavix Review   success       Review complete. 1 finding, highest critical, 1 verified by execution
+Cavix Review   success       Review complete. 2 actionable findings, highest critical, 1 verified by execution
 ```
 
-Expand it and you get the same Review Scope table the review comment opens with,
-and a Details link straight to the review. The point is that nobody has to wonder
-whether Cavix is running. Silence means the webhook never arrived, and the Checks
-box says so.
+Expand it and you get the count at each severity and a link to every finding.
+The point is that nobody has to wonder whether Cavix is running. Silence means
+the webhook never arrived, and the Checks box says so.
 
 An org can mark `Cavix Review` a required check under branch protection to gate
 merges on it. It concludes:
@@ -90,131 +93,77 @@ posts exactly as normal.
 ### 1. The pull request description
 
 Cavix owns a marked-off block inside the description and rewrites only that
-block, so whatever the author wrote stays exactly as they wrote it. The block
-carries a short summary of what the change does and why, and one bullet per
-changed file. That is all it carries.
+block, so whatever the author wrote stays exactly as they wrote it. The block is
+a short list of what the change brings, grouped by kind:
 
 ```markdown
-## ◈ Cavix Summary
+## Summary by Cavix
 
-Routes Stripe charge.refunded webhooks straight into issueRefund and writes an
-audit row for every refund. The refund path is not idempotent, so a re-delivered
-webhook can refund the same charge twice.
-
----
-
-### What Changed
-
-- `services/payments/refund.ts` · Issue the refund against the original charge
-- `services/payments/webhook.ts` · Handle Stripe retry deliveries
-- `test/refund.test.ts` · New retry regression test
+* **New features**
+  * Refunds now handle repeat Stripe deliveries.
+* **Tests**
+  * Added a regression test for a retried refund.
 ```
 
-When the change touches more than one file, a **call-flow diagram** follows the
-walkthrough: a Mermaid sequence diagram, which GitHub renders natively, of how
-the changed files now call each other.
+**No findings go here.** What a change does is durable: true on the first push
+and still true at merge. What is wrong with it is not. The author pushes a fix,
+and thirty seconds later a description that still says "1 critical" is lying to
+everybody who opens the page. They cannot correct it either, because the block
+belongs to Cavix.
 
-````markdown
-### Call flow
+### 2. The walkthrough comment
 
-```mermaid
-sequenceDiagram
-    participant P0 as webhook.ts
-    participant P1 as refund.ts
-    participant P2 as charges.ts
-    P0->>P1: issueRefund()
-    P1->>P2: chargeLookup()
-```
+One comment, posted once and rewritten in place on every push:
 
-<sub>Traced from `onWebhook`, across 3 files, from the resolved call graph.</sub>
-````
+- **Walkthrough:** what the change does, in a paragraph.
+- **Changes:** the files grouped by purpose, one row per group.
+- **Sequence Diagram(s):** how the changed files call each other, drawn natively
+  by GitHub, when the change crosses more than one file.
+- **Estimated code review effort:** 1 to 5, with minutes.
+- **Pre-merge checks:** whether the title and description match the change.
+- The list of commands.
 
-No model draws it. Every arrow is a call the Stage 4 graph resolved between two
-files it parsed, in the order the calls are written, so the picture is a
-measurement rather than an illustration. A call into a file this pull request
-does not touch is not drawn even when the import is right there, because Stage 4
-indexes the changed files and an arrow inferred from an import statement is a
-guess. A single-file change gets no diagram at all: one lifeline is a list, and
-the walkthrough above it is already a list.
+If the description cannot be written, which happens on a fork or when somebody
+revokes the permission, the summary folds in here instead of being lost.
 
-**No findings go here.** No verdict, no counts, no severities, not even a
-severity mark next to a file. This is deliberate and it matters.
-
-What a change does is durable. It is true on the first push and still true at
-merge. What is wrong with the change is not: the author reads the review, pushes
-a fix, and thirty seconds later a description that still says "1 critical" is
-lying to every person who opens the page afterwards. They cannot correct it
-either, because the block belongs to Cavix, not to them. So findings live on the
-review comment, which is dated, can be superseded by a fresh review, and gets
-marked outdated by GitHub on its own once the lines move.
-
-No line counts either, no "files changed" totals, no plus-and-minus columns.
-GitHub already prints all of that a few pixels above, and repeating it wastes the
-most valuable space on the page.
-
-### 2. The review comment
-
-This is where the whole review lives: the scope module, the verdict, and every
-finding. It opens with the **Review Scope & Effort** module, which says something
-no other tool on the page says: how far the analysis reached, what the security
-and policy gates read, how much of the result stands on executed evidence, and
-how much human attention is left to spend.
+### 3. The review comment
 
 ```markdown
-### ◈ Review Scope & Effort
+**Actionable comments posted: 2**
 
-| | Signal | Reading |
-| :--: | :--- | :--- |
-| ◇ | **Deep Scan** | 2 subsystems traversed · 3 changed regions · TypeScript |
-| ◇ | **Symbol Scope** | `issueRefund`, `onWebhook` |
-| ⬢ | **AST Verification** | 128 symbols resolved, cross-file impact mapped |
-| ▲ | **Security Gate** | ◆ 1 exposure, highest **critical** |
-| ⬢ | **Execution Proof** | 1 of 4 findings reproduced in a sealed sandbox, 1 discarded |
-| ▲ | **Policy Gate** | 1 of 3 org rules failing |
-| ◇ | **Confidence Score** | ●●●●○ 73% mean across the findings below |
-| ◇ | **Review Effort** | ◆◆◆◇◇ **3 of 5**, a focused read |
+> [!TIP]
+> **Fix with Cavix:** comment `@cavixcode fix` and Cavix opens a draft pull request
+> against this branch that applies 1 suggested fix, 1 of them already proven in the
+> sandbox. Nothing is merged without you.
 ```
 
-Above the table sits a small strip of coloured badges carrying the same facts.
-Below it comes the verdict callout, then a "Fix these first" callout naming only
-the findings at high severity or above, so a reviewer opening a thirty-finding PR
-knows which two matter before they start scrolling. Then the findings, grouped by
-file.
+Below that, folded, and only when there is something in them: findings on lines
+outside the diff, your organisation's rules, findings still open from earlier
+reviews, what this push resolved, minor notes, CI trends, cross-repo impact, one
+prompt covering every finding for an AI coding agent, and the review details
+(model, commits, files read, what was analysed and what was verified).
 
-If Cavix cannot write the description at all, which happens on a fork PR or when
-someone revokes the permission, the summary and walkthrough fold into this
-comment instead of being lost.
+A row whose stage did not run is left out rather than filled with something
+plausible. One invented statistic is enough to make somebody stop believing the
+proof claims, and the proof claims are the product.
 
-Every number in that module is measured. A row whose stage did not run is left
-out rather than filled with something plausible. If Stage 4 never ran, there is
-no AST Verification row. One invented statistic is enough to make somebody stop
-believing the proof claims, and the proof claims are the product.
+### 4. Inline comments
 
-### 3. Inline comments
-
-The detail hangs on the line at fault, introduced by a GitHub alert callout
-whose colour is the severity, followed by the sandbox transcript and a one-click
-suggested fix.
+The detail hangs on the line at fault:
 
 ````markdown
-> [!CAUTION]
-> **◆ Refund amount is taken from the untrusted webhook body**
->
-> <kbd>⬢ verified</kbd> <kbd>critical</kbd> <kbd>security</kbd> <kbd>confidence 94%</kbd>
+_🔒 Security_ | _🔴 Critical_ | _🔬 Verified_
+
+**Refund amount is taken from the untrusted webhook body.**
 
 A forged webhook body sets the refund amount, and nothing checks it against the
 original charge.
 
-**⬢ Execution proof.** The PoC exploit ran against this code in a sealed sandbox:
-
-```text
-[repro] node --test webhook.exploit.test.mjs → exit 0   exploit succeeded
-[suite] node --test                          → exit 0   existing suite still green
-```
-
-```suggestion
-  if (!refund.isSettled(id)) await charge.refund(amount);
-```
+▸ 🔬 Execution proof: the exploit ran in a sealed sandbox
+    [repro]     node --test webhook.exploit.test.mjs → exit 0   exploit succeeded
+    [suite]     node --test                          → exit 0   existing suite still green
+▸ 📝 Committable suggestion
+▸ 🤖 Prompt for AI Agents
 ````
 
 ---
@@ -225,47 +174,26 @@ These are enforced in code, in [services/orchestrator/src/poster/poster.ts](serv
 and covered by tests. A review gets forwarded to people who never asked for it,
 so it has to hold up as a document.
 
-**No emoji. Not one.** A comment sprinkled with robots and rockets reads like a
-toy, and this one gets forwarded to a VP. The visual language is geometric
-instead:
+**One fixed set of markers.** The layout is the one reviewers already know, and
+the symbols in it are Cavix's own:
 
-| Mark | Means |
-|---|---|
-| `◆` | critical |
-| `◈` | high |
-| `◇` | medium, and the neutral row mark |
-| `▪` | low |
-| `▫` | info |
-| `⬢` | proven by execution |
-| `▲` | needs attention |
-| `✓` `✕` | a policy check passed or failed |
-| `●●●●○` | a meter, filled to hollow |
+| Severity | | Kind | |
+|---|---|---|---|
+| critical | 🔴 Critical | a bug | ⚠️ Potential issue |
+| high | 🟠 Major | security | 🔒 Security |
+| medium | 🟡 Minor | proven by execution | 🔬 Verified |
+| low, info | 🔵 Trivial | minor notes | 🧹 Nitpick |
 
-There is a test that scans every surface Cavix posts and fails the build if a
-single emoji gets in.
+A test scans every surface Cavix posts and fails the build if any other symbol
+appears, and emoji a model writes are stripped on the way out.
 
-**Colour comes from things GitHub renders natively.** Alert callouts
-(`> [!CAUTION]`, `> [!WARNING]`, `> [!IMPORTANT]`, `> [!NOTE]`) draw a coloured
-vertical border, so the weight of a comment lands before the first word is read.
-Fenced `diff`, `ts` and `go` blocks carry syntax highlighting. `<kbd>` draws a
-bordered chip for the severity and confidence line. Colour is never carried by
-an emoji.
-
-**A small badge strip, and only there.** Up to five shields.io badges sit above
-the Scope table in muted hex: crimson, burnt amber, amber gold, slate, emerald.
-Never one badge per finding, because a hundred-finding review would then load
-like a web page from 2008. Set `CAVIX_REVIEW_BADGES=off` for an air-gapped
-GitHub Enterprise, where the image proxy cannot reach shields.io. The same facts
-stay in the table underneath, so all you lose is the colour.
-
-**Typography.** One H2 per surface, H3 for a section, H4 for a file, nothing
-larger. Sections separated by a horizontal rule with a blank line each side.
-Table rows are two lines at most, the second one small and dim.
+**A small badge strip, and only there.** Set `CAVIX_REVIEW_BADGES=off` for a
+GitHub Enterprise whose image proxy cannot reach shields.io. Air-gapped mode
+switches it off by itself.
 
 **Plain punctuation.** No em dashes or en dashes anywhere, including in text the
-model wrote. A `plain()` pass rewrites them on the way out along with smart
-quotes and ellipsis characters, because they read as machine-written the moment
-a human skims the comment.
+model wrote. A `plain()` pass rewrites them along with smart quotes and ellipsis
+characters.
 
 ---
 
@@ -320,9 +248,9 @@ The path a pull request takes:
 5. Every finding the model is confident about goes to the sandbox. Anything that
    fails to reproduce is dropped, and the count of dropped findings is stated on
    the review.
-6. The summary and the walkthrough are written into the pull request
-   description. The verdict, the scope module and the findings go into a review
-   comment, and the detail into inline comments.
+6. The summary is written into the pull request description and the walkthrough
+   into its own comment. The findings go inline, on the lines at fault, with a
+   review comment that counts them and carries what has no line of its own.
 7. The check run closes with its conclusion and a link to the review.
 8. The review is recorded on the dashboard, where accepting or rejecting a
    finding feeds the calibration loop.
@@ -387,7 +315,7 @@ stale), that finding stays in the summary and only its anchor is lost.
 
 ## Quick start
 
-You need Node 22.7 or newer, Go 1.21 or newer, and Docker for the local
+You need Node 22.18 or newer, Go 1.26 or newer, and Docker for the local
 Postgres and Redis.
 
 ```bash
@@ -399,7 +327,7 @@ cd services/edge && go test ./... && go run ./cmd/edge
 
 # 3. Everything else
 npm install
-npm test        # 428 tests, no infrastructure needed
+npm test        # more than a thousand tests, no infrastructure needed
 npm run demo    # prints a full review with no API key and no network
 ```
 
@@ -436,21 +364,28 @@ description, blocking off.
 | Setting | Default | What it does |
 |---|---|---|
 | Verify findings | On | Reproduce findings in a sandbox before posting, and drop the ones that fail |
-| Summary location | Description | Whether the summary and walkthrough go in the PR description or the review comment. Findings stay on the comment either way |
+| Summary location | Description | Whether the summary goes in the PR description or the walkthrough comment |
 | Let Cavix request changes | Off | Post as Request Changes instead of a comment, which blocks merge on a protected branch |
 | Blocking severities | critical | Which severities count as a failure while blocking is on |
 | Pre-merge checks | Off | Plain-English org rules compiled into deterministic, non-bypassable gates |
 | Summary | On | The plain-English description of the change |
-| Changed-files walkthrough | On | One bullet per changed file saying what it now does |
+| Changed-files table | On | The changed files grouped by purpose, in the walkthrough comment |
 | Call-flow diagram | On | A Mermaid sequence diagram of how the changed files now call each other. Only appears when the change actually crosses files |
-| Review Scope & Effort | On | The module that opens the review comment |
+| Review effort | On | A 1 to 5 estimate, with minutes, of the human review left to do |
 | Inline findings | On | Line-level comments. Turning this off moves every explanation into the review comment |
 | Verification proof | On | The sandbox transcript, commands and exit codes |
 | Comment tone | Concise | concise, detailed, educational, assertive or chill |
 | Path filters | None | Globs for which files get reviewed |
 
-Repositories can also carry a `.cavix.yaml` or `.cavix.json` for per-repo path
-filters, disabled agents, tone and `failOn` severities.
+A repository can also carry a `.cavix.yaml` or `.cavix.json` with path filters,
+disabled agents, tone, `failOn` severities and pre-merge rules. What it sets
+overrides the dashboard for that repository; what it leaves out keeps the
+dashboard's value. It is read from the branch being merged **into**, so a pull
+request cannot loosen the rules it is judged by.
+
+Owners and admins change settings, keys and repositories. Reviewers accept and
+reject findings. Members can look. People join a workspace with an invite link
+from the Team page.
 
 ## Talking to Cavix on a pull request
 
@@ -460,6 +395,7 @@ Anyone with write access to the repository can mention Cavix in a comment.
 |---|---|:---:|
 | `@cavixcode review` | Full review of the current head. Deletes Cavix's earlier inline comments first, dismisses a stale blocking review, and lifts a pause. | yes |
 | `@cavixcode summary` | Rewrites just the summary in the description. No findings, no inline comments. | yes, one cheap pass |
+| `@cavixcode fix` | Opens one draft pull request against this branch that applies the suggested fixes, saying which were proven. Needs the App's **Contents: Read & write** permission. | no |
 | `@cavixcode <question>` | Answers a question about the change, for example `@cavixcode does this handle a webhook retry?` | yes, one cheap pass |
 | `@cavixcode resolve` | Dismisses Cavix's blocking review and removes its inline comments. | no |
 | `@cavixcode pause` | Stops automatic reviews on this pull request. | no |
@@ -512,8 +448,9 @@ packages/
   license/         Offline Ed25519 signed licences
   legacy/          COBOL, PL/SQL, C, C++, Java, .NET and IaC modernization
   fixpr/           The verified fix-PR agent. Always a draft, never auto-merged
-  ide/             Pre-PR local review engine, for the VS Code and JetBrains plugins
+  ide/             Pre-PR local review engine, for editor plugins
   batch/           Modernization at scale, verification-gated per change
+  differ/          An exact Myers diff, for the one host that hands over no diff
   lenses/          The review-lens marketplace and per-org confidence models
   analytics/       ROI: action rate, defects caught, reviewer-hours saved
   review-session/  Fresh vs incremental reviews, the PR finding ledger, and the
@@ -521,9 +458,9 @@ packages/
   repoconfig/      The .cavix.yaml and .cavix.json parser
   pipeline/        Composes stages 3, 3c, 4, 7, 8 and 9 into runPhase1Review
 eval/              Gold-labelled PRs, competitor comparison, external benchmarks
-deploy/            Helm chart with deny-all egress, Terraform, cosign signing
+deploy/            One-server Compose install, Helm chart with deny-all egress, Terraform, cosign signing
 docs/compliance/   Air-gapped data flow, hardening, SOC 2 and ISO 27001 mapping
-editors/           The VS Code and JetBrains plugin manifests
+editors/           The VS Code extension, and a JetBrains descriptor with no code yet
 ```
 
 ---
@@ -553,11 +490,16 @@ likely to touch:
 | `CAVIX_GITLAB_URL` | `https://gitlab.com` | Your self-managed GitLab instance |
 | `CAVIX_GITLAB_WEBHOOK_SECRET` | none | On the **edge**. The token you set on the GitLab project hook. Without it, GitLab deliveries are rejected |
 | `CAVIX_BITBUCKET` | on | Set to `off` to stop reviewing Bitbucket Cloud pull requests |
-| `CAVIX_BITBUCKET_WEBHOOK_SECRET` | none | On the **edge**. The secret on your Bitbucket webhook. Without it, Bitbucket deliveries are rejected |
+| `CAVIX_BITBUCKET_WEBHOOK_SECRET` | none | On the **edge**. The secret on your Bitbucket webhook, Cloud or Data Center. Without it, Bitbucket deliveries are rejected |
 | `CAVIX_BITBUCKET_SERVER_URL` | none | Your self-hosted Bitbucket Data Center root. Setting it is what turns Data Center on: there is no default host |
 | `CAVIX_AZURE` | on | Set to `off` to stop reviewing Azure DevOps pull requests |
 | `CAVIX_AZURE_URL` | `https://dev.azure.com` | Your on-premises Azure DevOps Server collection |
 | `CAVIX_AZURE_WEBHOOK_SECRET` | none | On the **edge**. The **password** half of the Basic credential on your Azure service hook, because Azure web hooks sign nothing. Without it, Azure deliveries are rejected |
+| `CAVIX_REVIEW_CONCURRENCY` | `3` | Pull requests reviewed at once by one orchestrator. Set to 1 on a machine with 1GB of memory or less |
+| `CAVIX_SANDBOX_BACKEND` | `docker` | Where reproductions run: `docker` (isolated, no network) or `local` (a child process, for a machine without Docker) |
+| `CAVIX_AIRGAPPED` | off | Set to `true` on both Node services to refuse every outbound request except to the model, the dashboard and the code hosts you name. Needs `CAVIX_SELFHOSTED_URL` |
+| `CAVIX_SELFHOSTED_URL` | none | Your own OpenAI-compatible model server |
+| `CAVIX_EGRESS_ALLOW` | none | Extra hosts an air-gapped install may reach, comma-separated |
 | `CAVIX_METRICS` | on | Set to `off` to disable `/metrics` on both services |
 
 See [SETUP_KEYS.md](SETUP_KEYS.md) for how to get each credential, and
@@ -596,6 +538,7 @@ separate client, not a base URL.
 
 | Where | What |
 |---|---|
+| Edge | `CAVIX_BITBUCKET_WEBHOOK_SECRET`, and a repository webhook at the same `/webhook` URL with **Pull request: Opened**, **Source branch updated** and **Modified** ticked |
 | Orchestrator | `CAVIX_BITBUCKET_SERVER_URL` = your instance root. There is no default: every install has its own |
 | Dashboard | Paste an HTTP access token with repository **write** under **Integrations** |
 

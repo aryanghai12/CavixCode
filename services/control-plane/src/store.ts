@@ -641,8 +641,8 @@ export interface OAuthUserInput {
 
 function defaultSettings(): OrgSettings {
   return {
-    llmProvider: process.env.CAVIX_LLM_PROVIDER ?? "anthropic",
-    llmModel: process.env.CAVIX_LLM_MODEL ?? "claude-opus-5",
+    llmProvider: process.env.CAVIX_AIRGAPPED === "true" ? "selfhosted" : process.env.CAVIX_LLM_PROVIDER || "anthropic",
+    llmModel: process.env.CAVIX_LLM_MODEL || "claude-opus-5",
     autoReview: true,
     reviewDraftPRs: false,
     tone: "concise",
@@ -2029,14 +2029,14 @@ export class InMemoryStore implements Store {
 
   effectiveReviewsPerDay(org: string): number {
     const o = this.orgs.get(org);
-    if (!o) return Number(process.env.CAVIX_PAID_REVIEWS_PER_DAY ?? "1000000");
+    if (!o) return Number(process.env.CAVIX_PAID_REVIEWS_PER_DAY || "1000000");
     if (o.suspended) return 0;
     if (typeof o.reviewsPerDayOverride === "number") return o.reviewsPerDayOverride;
     const onTrial = !!o.trialEndsAt && Date.parse(o.trialEndsAt) > Date.now();
     const tier: OrgTier = onTrial ? "paid" : o.tier;
     return tier === "free"
-      ? Number(process.env.CAVIX_FREE_REVIEWS_PER_DAY ?? "25")
-      : Number(process.env.CAVIX_PAID_REVIEWS_PER_DAY ?? "1000000");
+      ? Number(process.env.CAVIX_FREE_REVIEWS_PER_DAY || "25")
+      : Number(process.env.CAVIX_PAID_REVIEWS_PER_DAY || "1000000");
   }
   /**
    * The per-pull-request limit for this workspace.
@@ -2132,7 +2132,7 @@ export class InMemoryStore implements Store {
 
     // Estimated only — Cavix does not charge here. Seats are members, priced at
     // the Team BYOK rate unless the deployment overrides it.
-    const pricePerSeat = Number(process.env.CAVIX_PRICE_PER_SEAT ?? "12");
+    const pricePerSeat = Number(process.env.CAVIX_PRICE_PER_SEAT || "12");
     const seatsIn = (pick: (o: Org) => boolean) =>
       orgs.filter(pick).reduce((sum, o) => sum + this.listTeam(o.name).length, 0);
     const onTrial = (o: Org) => (trialEnd(o) ?? 0) > now;

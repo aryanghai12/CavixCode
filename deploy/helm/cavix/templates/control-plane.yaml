@@ -1,3 +1,4 @@
+# The website, dashboard and API.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,30 +7,56 @@ metadata:
     app.kubernetes.io/name: control-plane
     {{- include "cavix.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.controlPlane.replicas }}
+  replicas: 1
+  # Stop the old one before starting the new: both alive for a moment is two
+  # writers of one snapshot, and the older of the two saves last.
+  strategy: { type: Recreate }
   selector:
     matchLabels: { app.kubernetes.io/name: control-plane, app.kubernetes.io/part-of: cavix }
   template:
     metadata:
       labels: { app.kubernetes.io/name: control-plane, app.kubernetes.io/part-of: cavix }
     spec:
-      imagePullSecrets: [{ name: {{ .Values.image.pullSecret }} }]
+      {{- include "cavix.pullSecrets" . | nindent 6 }}
       automountServiceAccountToken: false
       securityContext:
-        runAsNonRoot: {{ .Values.podSecurity.runAsNonRoot }}
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
         seccompProfile: { type: {{ .Values.podSecurity.seccompProfile }} }
       containers:
         - name: control-plane
           image: {{ .Values.image.registry }}/control-plane:{{ .Values.image.tag }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["node", "services/control-plane/src/main.ts"]
           securityContext:
             {{- include "cavix.securityContext" . | nindent 12 }}
           ports: [{ containerPort: {{ .Values.controlPlane.port }} }]
           env:
             - { name: CAVIX_CONTROL_PLANE_PORT, value: {{ .Values.controlPlane.port | quote }} }
             - { name: CAVIX_AIRGAPPED, value: {{ .Values.airGapped | quote }} }
+            - { name: CAVIX_DEMO, value: "false" }
+            - { name: CAVIX_PUBLIC_URL, value: {{ include "cavix.publicUrl" . | quote }} }
+            - { name: CAVIX_DATABASE_SSL, value: {{ if .Values.postgres.ssl }}"true"{{ else }}"off"{{ end }} }
+            - { name: CAVIX_SELFHOSTED_URL, value: {{ if or .Values.airGapped .Values.model.url }}{{ include "cavix.modelUrl" . | quote }}{{ else }}""{{ end }} }
+            {{- if .Values.airGapped }}
+            - { name: CAVIX_LLM_MODEL, value: {{ .Values.model.servedModel | quote }} }
+            {{- end }}
+            {{- range $key := list "DATABASE_URL" "CAVIX_SESSION_SECRET" "CAVIX_SECRET_KEY" "CAVIX_INTERNAL_TOKEN" }}
+            {{- include "cavix.secretEnv" (list $ $key true) | nindent 12 }}
+            {{- end }}
+            {{- range $key := list "CAVIX_ADMIN_EMAILS" "CAVIX_GITHUB_CLIENT_ID" "CAVIX_GITHUB_CLIENT_SECRET" "CAVIX_GITHUB_APP_SLUG" }}
+            {{- include "cavix.secretEnv" (list $ $key false) | nindent 12 }}
+            {{- end }}
           resources: {{- toYaml .Values.controlPlane.resources | nindent 12 }}
           readinessProbe: { httpGet: { path: /healthz, port: {{ .Values.controlPlane.port }} } }
+          livenessProbe: { httpGet: { path: /healthz, port: {{ .Values.controlPlane.port }} }, initialDelaySeconds: 20, periodSeconds: 20 }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: license, mountPath: /etc/cavix/license, readOnly: true }
+      volumes:
+        - { name: tmp, emptyDir: {} }
+        - { name: license, secret: { secretName: {{ .Values.license.secretName }}, optional: true } }
 ---
 apiVersion: v1
 kind: Service

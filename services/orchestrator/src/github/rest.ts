@@ -83,7 +83,7 @@ export class RestGitHubClient implements ReviewPlatform {
 
   constructor(opts: RestGitHubOptions) {
     this.tokens = opts.tokens;
-    this.baseUrl = opts.baseUrl ?? "https://api.github.com";
+    this.baseUrl = opts.baseUrl || "https://api.github.com";
     this.webUrl = webRootFrom(this.baseUrl);
     this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);
     this.userAgent = opts.userAgent ?? "cavix-orchestrator";

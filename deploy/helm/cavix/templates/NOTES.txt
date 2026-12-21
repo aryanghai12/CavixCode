@@ -2,15 +2,29 @@ Cavix {{ .Chart.AppVersion }} installed in namespace "{{ .Release.Namespace }}".
 
 Mode: {{ if .Values.airGapped }}AIR-GAPPED (zero outbound; in-cluster model only){{ else }}connected (BYOK cloud models permitted){{ end }}
 
+It needs a Secret called "{{ .Values.secretName }}" in this namespace. Until that
+exists the pods wait in CreateContainerConfigError. deploy/README.md has the command.
+
+Watch it start:
+  kubectl -n {{ .Release.Namespace }} get pods
+
+{{ if .Values.airGapped -}}
 Prove the air-gap (no egress leaves the cluster):
   kubectl -n {{ .Release.Namespace }} get networkpolicy
   # cavix-default-deny-egress has egress: []  (no 0.0.0.0/0 anywhere)
   kubectl -n {{ .Release.Namespace }} exec deploy/cavix-orchestrator -- \
     sh -c 'wget -T3 -qO- https://api.anthropic.com || echo "BLOCKED (expected)"'
-  # → BLOCKED (expected): the NetworkPolicy denies it, and the gateway EgressGuard
-  #   refuses any host that is not the in-cluster model.
+  # The NetworkPolicy denies it, and the application's own egress guard refuses
+  # any host that is not the model, the dashboard, or a code host you named.
 
+{{ end -}}
 Dashboard:
+{{- if .Values.ingress.enabled }}
+  {{ include "cavix.publicUrl" . }}
+Webhook URL for your code host:
+  {{ include "cavix.publicUrl" . }}/webhook
+{{- else }}
   kubectl -n {{ .Release.Namespace }} port-forward svc/cavix-control-plane {{ .Values.controlPlane.port }}:{{ .Values.controlPlane.port }}
-
-License: mounted from secret "{{ .Values.license.secretName }}" and verified OFFLINE.
+Webhooks: ingress is off, so expose the service "cavix-edge" (port {{ .Values.edge.port }}, path
+  /webhook) to your code host yourself, or set ingress.enabled=true.
+{{- end }}

@@ -33,7 +33,8 @@ func main() {
 	// is handy for local smoke tests; production sets the Redis address.
 	var producer queue.Producer
 	if cfg.RedisAddr == "" {
-		log.Warn("CAVIX_REDIS_ADDR empty — using in-memory queue (jobs are NOT durable)")
+		log.Warn("no Redis configured: jobs go to an in-memory queue that nothing reads, so no pull request will be reviewed",
+			"fix", "set CAVIX_REDIS_URL to the same value as the orchestrator")
 		producer = queue.NewFakeProducer()
 	} else {
 		p, err := queue.NewRedisStreamProducerWithOptions(cfg.RedisAddr, cfg.StreamKey, resp.Options{

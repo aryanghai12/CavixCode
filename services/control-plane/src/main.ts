@@ -9,14 +9,15 @@ import { createControlPlane } from "./server.ts";
 import { InMemoryStore } from "./store.ts";
 import { PostgresPersistence, startAutosave, recoveryChoice, type Autosave } from "./persistence.ts";
 import { demoEnabled } from "./github.ts";
+import { enforceAirgap } from "@cavix/gateway";
 
 function log(level: string, msg: string, meta?: Record<string, unknown>): void {
   console.log(JSON.stringify({ level, service: "control-plane", msg, ...meta }));
 }
 
 // Honor $PORT so managed hosts (Render/Railway/Fly/Heroku) work with no extra config.
-const port = Number(process.env.CAVIX_CONTROL_PLANE_PORT ?? process.env.PORT ?? "8088");
-const host = process.env.CAVIX_CONTROL_PLANE_HOST ?? "0.0.0.0";
+const port = Number(process.env.CAVIX_CONTROL_PLANE_PORT || process.env.PORT || "8088");
+const host = process.env.CAVIX_CONTROL_PLANE_HOST || "0.0.0.0";
 
 // Seed a demo workspace so the dashboard isn't empty on first run.
 // Demo credentials (dev only):  demo@cavix.dev  /  cavixdemo
@@ -181,13 +182,18 @@ function reportConfig(dbUrl: string | undefined): void {
 }
 
 async function main(): Promise<void> {
+  // The dashboard says "air-gapped" when this variable is set, so this process
+  // has to be: signing in with github.com and listing cloud models are outbound
+  // calls like any other.
+  const airgap = enforceAirgap();
+  if (airgap) log("info", "air-gapped: outbound requests are limited to these hosts and in-cluster services", { allowed: airgap.allowedHosts.join(",") || "(none)" });
   const store = new InMemoryStore();
   let autosave: Autosave | null = null;
   // True only while background recovery is still in flight; see the block that
   // sets it, and ControlPlaneOptions.readOnly in server.ts.
   let recovering = false;
 
-  const dbUrl = process.env.DATABASE_URL ?? process.env.CAVIX_DATABASE_URL;
+  const dbUrl = process.env.DATABASE_URL || process.env.CAVIX_DATABASE_URL;
   reportConfig(dbUrl);
   if (dbUrl) {
     try {

@@ -24,6 +24,10 @@ coverage/
 *.pem
 *.key
 secrets/
+# Database dumps and copies of .env, written by deploy/oracle/backup.sh
+deploy/oracle/backups/
+*.env.previous
+.env.previous
 
 # Logs
 *.log

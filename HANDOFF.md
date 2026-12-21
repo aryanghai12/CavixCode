@@ -31,13 +31,34 @@ The live review path (`services/orchestrator/src/main.ts` → `runReview`) runs
 Gates, all green as of this handoff:
 
 ```
-npm test                    749 tests
+npm test                    about 1,160 tests
 npx tsc --noEmit            0 errors, and it now covers control-plane tests and scripts/
 cd services/edge && go test ./...
 npm run demo                npm run eval (F1 100%)  npm run airgap-demo  npm run phase4-demo
 ```
 
-## What was built this session
+## The audit of December 2026
+
+Every file was read and probed. What a future session should know:
+
+- **Joining a workspace takes an invite** (`Invite` in `store.ts`). Its name is not a
+  secret, and it used to be all that was needed.
+- **`viewer(store, req)` is the session**, never `sessionFromRequest` on its own. The cookie
+  says who somebody is; the store says which workspace and role they have now.
+- **Requests are shaped per model** (`packages/gateway/src/providers/traits.ts`). Newer
+  Claude and GPT models reject `temperature`, so it is omitted for them.
+- **`VERIFIED` requires the test to have run.** A missing toolchain, a broken import or a
+  timeout is `INCONCLUSIVE`, not a reproduction.
+- **A review job gets its own copy of `deps`.** The shared object being mutated by one GitLab
+  job is what silently dropped every GitHub job after it.
+- **An empty environment variable is an unset one**: `||`, not `??`, except for
+  `CAVIX_SECRET_KEY`, where changing the reading would change the key.
+- **The control-plane is single-instance.** It snapshots its whole state, so two of them
+  overwrite each other. The Helm chart has no replica setting for that reason.
+- **No inline event handlers in `public/`.** The CSP refuses them. Add an entry to `ACTIONS`
+  in `app.js` and use `data-act`.
+
+## What was built before that
 
 ### Azure DevOps, and the differ it needed
 
@@ -168,11 +189,10 @@ argument for writing the fixture first:
 
 Nothing in the thirteen stages. What remains is smaller:
 
-1. **`ReviewWorkflowDeps.github` should be renamed.** It is the default platform
-   client and its type is right (`ReviewPlatform`); only the property name is
-   historical, and it is now wrong on five hosts rather than two. Do it in a
-   commit that does nothing else, because it touches every construction site in
-   the service and in the tests.
+1. **SAML, SCIM, the audit log and licences are not connected to the control-plane.**
+   `packages/governance` and `packages/license` are finished and tested; there is no
+   screen, route or stored setting that uses them. There is also no email
+   verification and no password reset.
 2. **Azure's `diffs/commits` truncation is reported but not paged.** When Azure
    says `allChangesIncluded: false` the review says so honestly, which is the
    important half. Paging `$top`/`$skip` to get the rest is ordinary work.
@@ -197,10 +217,10 @@ Nothing in the thirteen stages. What remains is smaller:
   A test fails the build if anything outside that set appears, and `plain()`
   strips any emoji the model writes, so the page only ever carries Cavix's own
   markers. No em dashes or en dashes.
-- **The Scope module never states a number it did not measure.** Rows render only
-  when their stage actually ran and covered what it claims. The newest example is
-  the `Diff Coverage` row and the `Not Reviewed` section, which exist so an Azure
-  review cannot quietly claim to have read a file it could not diff.
+- **A review never states a number it did not measure.** Sections render only when
+  their stage actually ran and covered what it claims. The clearest example is the
+  `Not Reviewed` section, which exists so an Azure review cannot quietly claim to
+  have read a file it could not diff.
 - **Every new stage must fail soft.** `deepReview`, `verify`, `blastRadius`,
   `regression` and `indexGraph` are all injected steps whose failure falls back
   rather than costing a customer their review. Copy that shape.
@@ -240,9 +260,7 @@ Five worked examples now. In order:
 >
 > All thirteen stages run on real pull requests, on all five code hosts, and the
 > learning loop is closed on both ends. There is no large feature outstanding.
-> What is left is listed in HANDOFF.md under "What is genuinely left", and item 1
-> (renaming `ReviewWorkflowDeps.github`) is the one worth doing first, in a commit
-> that does nothing else.
+> What is left is listed in HANDOFF.md under "What is genuinely left".
 >
 > So the real task is the one this codebase rewards most: **pick a package, probe
 > it with a realistic fixture, and tell me what breaks.** Every package here was
@@ -270,8 +288,8 @@ Five worked examples now. In order:
 > is right, say so and move on; a session that proves a package works is a good
 > session.
 >
-> House rules, all enforced by tests: no emoji anywhere Cavix posts, no em or en
-> dashes, the Scope module never states a number that was not measured, every
+> House rules, all enforced by tests: only the approved markers in anything Cavix
+> posts, no em or en dashes, a review never states a number that was not measured, every
 > stage fails soft rather than costing a customer their review, and per-review
 > state never lives on an object built at boot. Add tests that need no
 > infrastructure, and keep `npm test`, `npx tsc --noEmit` and

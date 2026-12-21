@@ -155,8 +155,8 @@ This is the part no script can do for you. In your GitHub App's settings
 | Field | Value |
 |---|---|
 | Homepage URL | `https://YOUR-HOST` |
-| Callback URL | `https://YOUR-HOST/api/auth/github/callback` |
-| Setup URL | `https://YOUR-HOST/app` — tick "Redirect on update" |
+| Callback URL (two) | `https://YOUR-HOST/api/github/setup`, then `https://YOUR-HOST/api/auth/github/callback` |
+| Setup URL | `https://YOUR-HOST/api/github/setup` — tick "Redirect on update" |
 | Webhook URL | `https://YOUR-HOST/webhook` |
 | Webhook secret | the value `bootstrap.sh` printed |
 
@@ -164,7 +164,8 @@ Subscribe to **both** "Pull request" **and** "Issue comment". `issue_comment` is
 what delivers `@cavixcode review`; without it those commands never arrive at all.
 
 Permissions: Pull requests **Read & write**, Contents **Read** (or **Read & write** to let `@cavixcode fix` open fix pull requests), Metadata
-**Read**, and Checks **Read & write** if you want the row in the Checks box.
+**Read**, Issues **Read & write** (replies and reactions), Actions **Read** (build trends),
+and Checks **Read & write** if you want the row in the Checks box.
 
 ### 7. Copy up the App's private key
 

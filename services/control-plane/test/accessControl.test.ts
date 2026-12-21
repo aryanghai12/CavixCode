@@ -720,3 +720,19 @@ test("stopping waits for the save already on its way, so an older copy cannot la
   await autosave.stop();
   assert.deepEqual(landed, [1, 2]);
 });
+
+test("coming back from GitHub's own settings page refreshes what Cavix can see", async () => {
+  await withEnv(LIVE, () =>
+    withServer(async (base, store) => {
+      const who = await signUp(base, "acme");
+      store.setOAuthToken(who.id, { accessToken: "gho_x" });
+      const back = (headers = {}) => send(base, "GET", "/api/github/setup?installation_id=999&setup_action=update", undefined, headers);
+      await withGitHub(INSTALLED, async () => {
+        const res = await back(who.headers);
+        assert.equal(res.headers.get("location"), "/app/repositories?connected=");
+      });
+      assert.deepEqual(store.listInstallations("acme").map((i) => i.id), [5], "what GitHub lists, not what the address claims");
+      assert.match((await back()).headers.get("location") ?? "", /^\/login\?next=/);
+    }),
+  );
+});

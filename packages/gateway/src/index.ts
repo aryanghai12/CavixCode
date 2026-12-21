@@ -8,4 +8,4 @@ export { GoogleProvider, listGoogleModels, type GoogleOptions } from "./provider
 export { OpenAIProvider, listOpenAICompatibleModels, tokenBudgetField, type OpenAIOptions } from "./providers/openai.ts";
 export { SelfHostedProvider, type SelfHostedOptions } from "./providers/selfhosted.ts";
 export { createGuardedFetch, hostAllowed, EgressBlockedError, type EgressPolicy } from "./egress.ts";
-export { createAirgappedGateway, type AirgapGatewayOptions, type AirgapGateway } from "./airgap.ts";
+export { createAirgappedGateway, airgapPolicyFromEnv, enforceAirgap, type AirgapGatewayOptions, type AirgapGateway } from "./airgap.ts";

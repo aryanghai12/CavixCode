@@ -15,6 +15,7 @@ import {
   OpenAIProvider,
   SelfHostedProvider,
   type LLMProvider,
+  enforceAirgap,
 } from "@cavix/gateway";
 import { loadConfig } from "./config.ts";
 import { RestGitHubClient, StaticTokenProvider } from "./github/rest.ts";
@@ -62,7 +63,7 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 // don't bind one. Also gives you a real /healthz to watch. Binds $PORT when set.
 function startHealthServer(status: { redis: string }, metrics: Recorder): void {
   if (process.env.CAVIX_HEALTH_SERVER === "off") return;
-  const port = Number(process.env.PORT ?? process.env.CAVIX_HEALTH_PORT ?? "8080");
+  const port = Number(process.env.PORT || process.env.CAVIX_HEALTH_PORT || "8080");
   http
     .createServer((req, res) => {
       if (req.url === "/healthz" || req.url === "/") {
@@ -88,6 +89,16 @@ function startHealthServer(status: { redis: string }, metrics: Recorder): void {
 }
 
 async function main() {
+  // Before anything is constructed, so nothing can keep an unguarded `fetch`.
+  const airgap = enforceAirgap();
+  if (airgap) {
+    log("info", "air-gapped: this process can reach these hosts, loopback and in-cluster services, and nothing else", {
+      allowed: airgap.allowedHosts.join(",") || "(none)",
+    });
+    if (!process.env.CAVIX_SELFHOSTED_URL) {
+      log("error", "air-gapped with no model: set CAVIX_SELFHOSTED_URL to your in-cluster endpoint. Every review will fail until you do.");
+    }
+  }
   const cfg = loadConfig();
 
   // Metrics are ON unless switched off. They are in-process counters behind a
@@ -96,16 +107,22 @@ async function main() {
   const metrics: Recorder =
     process.env.CAVIX_METRICS === "off"
       ? NOOP_RECORDER
-      : makeRecorder(createMetrics(process.env.CAVIX_VERSION ?? "dev"));
+      : makeRecorder(createMetrics(process.env.CAVIX_VERSION || "dev"));
 
   // Provider registry. EVERY provider offered in the dashboard's AI & BYOK
   // dropdown must be registered here — an org that picks one we did not register
   // gets a failed review on every PR, which is exactly what "unknown provider
   // google" was.
   const providers = new Map<string, LLMProvider>([
-    ["anthropic", new AnthropicProvider()],
-    ["google", new GoogleProvider()],
-    ["openai", new OpenAIProvider()],
+    // Air-gapped, the cloud providers do not exist. The guard would stop them
+    // anyway; not offering them makes the failure say "unknown provider".
+    ...(airgap
+      ? []
+      : ([
+          ["anthropic", new AnthropicProvider()],
+          ["google", new GoogleProvider()],
+          ["openai", new OpenAIProvider()],
+        ] as Array<[string, LLMProvider]>)),
     ["fake", new FakeProvider(() => '{"summary":"dry run","findings":[]}')],
   ]);
   // Self-hosted needs an endpoint; only offer it when one is configured.
@@ -119,7 +136,11 @@ async function main() {
   // own key/model chosen on the dashboard (falls back to env config otherwise).
   const cpUrl = process.env.CAVIX_CONTROL_PLANE_URL;
   const internalToken = process.env.CAVIX_INTERNAL_TOKEN;
-  const resolver = cpUrl && internalToken
+  //
+  // Air-gapped there is one model for everybody, and it is the operator's. A
+  // workspace that saved a cloud key before the switch would otherwise fail every
+  // review on a provider that is not there.
+  const resolver = cpUrl && internalToken && !airgap
     ? makeControlPlaneResolver({ url: cpUrl, token: internalToken, logger: { warn: (m, meta) => log("warn", m, meta) } })
     : undefined;
   if (resolver) log("info", "BYOK: resolving org keys from the control-plane", { url: cpUrl });
@@ -175,7 +196,10 @@ async function main() {
     githubConfigError: tokens instanceof GitHubAppTokenProvider ? tokens.configError : null,
     controlPlaneUrl: cpUrl,
     internalToken,
-    redisConfigured: !!cfg.redis.host && cfg.redis.host !== "127.0.0.1",
+    // Whether anybody said where Redis is, not whether it is somewhere else: a
+    // laptop's own Redis is a perfectly good answer.
+    redisConfigured: ["CAVIX_REDIS_URL", "REDIS_URL", "CAVIX_REDIS_HOST", "CAVIX_REDIS_ADDR"].some((k) => !!process.env[k]),
+    airgapped: !!airgap,
     providers: [...providers.keys()],
   })
     .then((results) => {
@@ -232,7 +256,7 @@ async function main() {
   let verify;
   if (process.env.CAVIX_VERIFY !== "off") {
     try {
-      const backend = selectBackend(process.env.CAVIX_SANDBOX_BACKEND ?? "docker", (m) =>
+      const backend = selectBackend(process.env.CAVIX_SANDBOX_BACKEND || "docker", (m) =>
         log("warn", m),
       );
       verify = makeVerifyStep({
@@ -351,7 +375,7 @@ async function main() {
     ? makeRunClient({
         url: cpUrl,
         token: internalToken,
-        worker: process.env.RENDER_INSTANCE_ID ?? process.env.HOSTNAME ?? "orchestrator",
+        worker: process.env.RENDER_INSTANCE_ID || process.env.HOSTNAME || "orchestrator",
         logger: { info: (m, meta) => log("info", m, meta), warn: (m, meta) => log("warn", m, meta) },
       })
     : undefined;
@@ -370,7 +394,7 @@ async function main() {
   // deployment with no GitLab configured simply drops GitLab jobs, which it will
   // never receive anyway because the edge rejects them without its own secret.
   const platforms: Record<string, ReviewPlatform> = {};
-  if (cpUrl && internalToken && process.env.CAVIX_GITLAB !== "off") {
+  if (cpUrl && internalToken && process.env.CAVIX_GITLAB !== "off" && (!airgap || process.env.CAVIX_GITLAB_URL)) {
     platforms.gitlab = new RestGitLabClient({
       tokens: makeControlPlaneTokens({
         url: cpUrl,
@@ -381,13 +405,13 @@ async function main() {
       logger: { info: (m, meta) => log("info", m, meta) },
     });
     log("info", "gitlab reviews on: merge requests are reviewed through the same workflow", {
-      instance: process.env.CAVIX_GITLAB_URL ?? "https://gitlab.com",
+      instance: process.env.CAVIX_GITLAB_URL || "https://gitlab.com",
     });
   }
 
   // Bitbucket Cloud, on the same terms as GitLab: a workspace token from the
   // control-plane, so without one there is nowhere to authenticate from.
-  if (cpUrl && internalToken && process.env.CAVIX_BITBUCKET !== "off") {
+  if (cpUrl && internalToken && process.env.CAVIX_BITBUCKET !== "off" && !airgap) {
     platforms.bitbucket = new RestBitbucketClient({
       tokens: makeControlPlaneTokens({
         url: cpUrl,
@@ -427,7 +451,7 @@ async function main() {
   // the note at the top of azure/rest.ts, and `diffLimitations`, which is how a
   // file that could not be diffed exactly reaches the reader instead of being
   // dropped.
-  if (cpUrl && internalToken && process.env.CAVIX_AZURE !== "off") {
+  if (cpUrl && internalToken && process.env.CAVIX_AZURE !== "off" && (!airgap || process.env.CAVIX_AZURE_URL)) {
     platforms["azure-devops"] = new RestAzureClient({
       tokens: makeControlPlaneTokens({
         url: cpUrl,
@@ -439,7 +463,7 @@ async function main() {
       logger: { info: (m, meta) => log("info", m, meta) },
     });
     log("info", "azure devops reviews on: the diff is computed locally, files it cannot diff are named on the review", {
-      instance: process.env.CAVIX_AZURE_URL ?? "https://dev.azure.com",
+      instance: process.env.CAVIX_AZURE_URL || "https://dev.azure.com",
       commands: "off (an arbitrary commenter's push permission cannot be checked without org-level scopes)",
     });
   }
@@ -479,7 +503,7 @@ async function main() {
     summaryInDescription: process.env.CAVIX_SUMMARY_IN_DESCRIPTION !== "off",
     // Coloured badges on the review header. Turn off for air-gapped GitHub
     // Enterprise, where the image proxy cannot reach shields.io.
-    badges: process.env.CAVIX_REVIEW_BADGES !== "off",
+    badges: process.env.CAVIX_REVIEW_BADGES !== "off" && !airgap,
     logger: { info: (m, meta) => log("info", m, meta), error: (m, meta) => log("error", m, meta) },
   });
 
@@ -498,9 +522,9 @@ async function main() {
   startHealthServer(health, metrics);
 
   // Durable engine: BullMQ if available, else inline (dev). Same port either way.
-  const useBull = (process.env.CAVIX_ENGINE ?? "bullmq") === "bullmq";
+  const useBull = (process.env.CAVIX_ENGINE || "bullmq") === "bullmq";
   const engine = useBull
-    ? new BullMqEngine({ connection: bullConnection, concurrency: Number(process.env.CAVIX_REVIEW_CONCURRENCY ?? "3") || 3, logger: { info: (m, meta) => log("info", m, meta), error: (m, meta) => log("error", m, meta) } })
+    ? new BullMqEngine({ connection: bullConnection, concurrency: Number(process.env.CAVIX_REVIEW_CONCURRENCY || "3") || 3, logger: { info: (m, meta) => log("info", m, meta), error: (m, meta) => log("error", m, meta) } })
     : new InlineEngine({ logger: { info: (m, meta) => log("info", m, meta), error: (m, meta) => log("error", m, meta) } });
   engine.registerWorker(handler);
   if (engine instanceof BullMqEngine) await engine.start();
@@ -523,7 +547,7 @@ async function main() {
   // provisioning, misconfigured URL, cold start), log and retry instead of exiting.
   // The health server stays up throughout, so the deploy reports healthy and heals
   // itself once Redis is available.
-  const retryMs = Number(process.env.CAVIX_REDIS_RETRY_MS ?? "10000");
+  const retryMs = Number(process.env.CAVIX_REDIS_RETRY_MS || "10000");
   while (!controller.signal.aborted) {
     try {
       const source = await RedisStreamSource.create({

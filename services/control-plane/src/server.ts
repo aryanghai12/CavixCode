@@ -52,13 +52,13 @@ async function listModelsForProvider(provider: string, apiKey: string): Promise<
   let models: ModelInfo[];
   switch (provider) {
     case "anthropic":
-      models = await listAnthropicModels(apiKey, { baseUrl: process.env.CAVIX_ANTHROPIC_BASE_URL });
+      models = await listAnthropicModels(apiKey, { baseUrl: process.env.CAVIX_ANTHROPIC_BASE_URL || undefined });
       break;
     case "google":
-      models = await listGoogleModels(apiKey, { baseUrl: process.env.CAVIX_GOOGLE_BASE_URL });
+      models = await listGoogleModels(apiKey, { baseUrl: process.env.CAVIX_GOOGLE_BASE_URL || undefined });
       break;
     case "openai":
-      models = await listOpenAICompatibleModels(apiKey, { baseUrl: process.env.CAVIX_OPENAI_BASE_URL });
+      models = await listOpenAICompatibleModels(apiKey, { baseUrl: process.env.CAVIX_OPENAI_BASE_URL || undefined });
       break;
     case "selfhosted": {
       const baseUrl = process.env.CAVIX_SELFHOSTED_URL;
@@ -115,7 +115,7 @@ const reviewsRecorded = metricsRegistry.counter(
   "Reviews accepted onto the dashboard by outcome (stored, rejected). A steady rejected line means reviews are being produced and lost.",
 );
 metricsRegistry.gauge("cavix_build_info", "Always 1. The version is the label.").set(1, {
-  version: process.env.CAVIX_VERSION ?? "dev",
+  version: process.env.CAVIX_VERSION || "dev",
 });
 
 /**
@@ -538,6 +538,29 @@ async function apiRoute(
   if (m === "GET" && p === "/api/github/setup") {
     const cookies = parseCookies(req.headers.cookie);
     const state = url.searchParams.get("state") ?? "";
+    // Somebody changed the selection on GitHub's own settings page, which is
+    // where "Change repositories" sends them. GitHub brings them back here with
+    // no state, because Cavix did not start the trip. Nothing on the address is
+    // used: their own GitHub credential is asked what it can see now.
+    if (!state) {
+      const s = viewer(store, req);
+      if (!s) {
+        res.writeHead(302, { location: `/login?next=${encodeURIComponent("/app/repositories")}` });
+        return void res.end();
+      }
+      try {
+        const token = await liveGitHubToken(store, s.uid);
+        if (token) {
+          const installs = await gh.getInstallations(token);
+          await reconcileInstallations(store, store.getUser(s.uid)!, installs, await loadRepoLists(token, installs));
+        }
+      } catch (err) {
+        // The Repositories page asks again and says what is wrong.
+        log("warn", "could not refresh installations after a change on GitHub", { err: (err as Error).message });
+      }
+      res.writeHead(302, { location: "/app/repositories?connected=" });
+      return void res.end();
+    }
     const rec = store.takeOAuthState(state);
     // Both must agree. The cookie alone can be replayed from a captured URL; the
     // server record alone cannot prove the browser that finished is the browser

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createGuardedFetch, hostAllowed, EgressBlockedError, SelfHostedProvider, createAirgappedGateway } from "@cavix/gateway";
+import { createGuardedFetch, hostAllowed, EgressBlockedError, SelfHostedProvider, createAirgappedGateway, enforceAirgap } from "@cavix/gateway";
 
 const MODEL = "http://cavix-model.cavix.svc.cluster.local:8000";
 
@@ -124,4 +124,31 @@ test("a redirect to another allowed host does not carry the first host's credent
   assert.equal(seen[0].get("authorization"), "Bearer k");
   assert.equal(seen[1].get("authorization"), null);
   assert.equal(seen[1].get("x-keep"), "1");
+});
+
+test("the live switch guards every fetch in the process, and only the operator's hosts pass", async () => {
+  const real = globalThis.fetch;
+  const reached: string[] = [];
+  globalThis.fetch = (async (url: string) => {
+    reached.push(new URL(url).hostname);
+    return new Response("ok");
+  }) as unknown as typeof fetch;
+  try {
+    assert.equal(enforceAirgap({ CAVIX_SELFHOSTED_URL: "http://model:8000" }), null, "off unless asked for");
+    const policy = enforceAirgap({
+      CAVIX_AIRGAPPED: "true",
+      CAVIX_SELFHOSTED_URL: "http://model.internal:8000",
+      CAVIX_GITLAB_URL: "https://gitlab.bank.local",
+      CAVIX_AZURE_URL: "",
+      CAVIX_EGRESS_ALLOW: "vault.bank.local, ",
+    });
+    assert.deepEqual(policy?.allowedHosts, ["model.internal", "gitlab.bank.local", "vault.bank.local"]);
+    await fetch("https://gitlab.bank.local/api/v4/user");
+    for (const out of ["https://api.anthropic.com/v1/messages", "https://gitlab.com/x", "https://dev.azure.com/x"]) {
+      await assert.rejects(fetch(out), EgressBlockedError, out);
+    }
+    assert.deepEqual(reached, ["gitlab.bank.local"]);
+  } finally {
+    globalThis.fetch = real;
+  }
 });

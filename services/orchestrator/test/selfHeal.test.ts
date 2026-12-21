@@ -451,3 +451,12 @@ test("isZeroQuota separates 'no quota for this model' from 'slow down'", () => {
   assert.equal(isZeroQuota("google: HTTP 429 : Resource exhausted, retry shortly"), false);
   assert.equal(isZeroQuota("google: HTTP 429 : limit: 20, model: x"), false);
 });
+
+test("preflight: an air-gapped install is not told off for having no cloud provider", async () => {
+  const providers = async (list: string[]) =>
+    (await preflight({ redisConfigured: true, providers: list, airgapped: true })).find((r) => r.name === "llm-providers");
+  assert.equal((await providers(["fake", "selfhosted"]))?.ok, true);
+  const none = await providers(["fake"]);
+  assert.equal(none?.ok, false);
+  assert.match(none?.detail ?? "", /CAVIX_SELFHOSTED_URL/);
+});

@@ -150,7 +150,7 @@ export class RestAzureClient implements ReviewPlatform {
 
   constructor(opts: RestAzureOptions) {
     this.tokens = opts.tokens;
-    this.root = (opts.baseUrl ?? "https://dev.azure.com").replace(/\/+$/, "");
+    this.root = (opts.baseUrl || "https://dev.azure.com").replace(/\/+$/, "");
     this.webUrl = this.root;
     this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);
     this.logger = opts.logger;

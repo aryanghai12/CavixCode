@@ -95,12 +95,12 @@ This is what makes the actual review "thinking" happen. Needed for Levels B, C, 
 ```powershell
 $env:CAVIX_LLM_API_KEY = "sk-ant-api03-...."
 $env:CAVIX_LLM_PROVIDER = "anthropic"          # the AI vendor (default)
-$env:CAVIX_LLM_MODEL    = "claude-opus-4-8"     # which model — see note below
+$env:CAVIX_LLM_MODEL    = "claude-opus-5"     # which model — see note below
 ```
 
-> **Which model to put in `CAVIX_LLM_MODEL`?** Use a valid current Claude model id.
-> Good choices: `claude-opus-4-8` (smartest) or `claude-sonnet-4-6` (cheaper/faster,
-> the code's default). You can change it any time.
+> **Which model to put in `CAVIX_LLM_MODEL`?** Leave it out and you get the
+> default, `claude-opus-5`. A cheaper, faster choice is `claude-sonnet-5-5`. You can
+> change it any time.
 
 > **Want to use GPT or Gemini instead?** Set `CAVIX_LLM_PROVIDER` to that vendor and
 > use that vendor's API key + model id. Get an OpenAI key at
@@ -139,7 +139,8 @@ product you use the GitHub **App** instead (③) — don't ship this to customer
 ```powershell
 $env:CAVIX_GITHUB_TOKEN = "github_pat_...."
 ```
-Then run `npm run orchestrator`, open a PR on that repo, and Cavix will review it.
+The full recipe is **PART 6, Level B**: the orchestrator also needs a queue to take
+work from and something to tell it a pull request was opened.
 
 ---
 
@@ -187,7 +188,7 @@ must feed in: **App ID (④)**, **Private key (⑤)**, and **Webhook secret (⑥
 
    | Setting on the App page | Set it to | Why |
    |---|---|---|
-   | **Callback URL** | `https://YOUR-SITE/api/github/setup` | Where GitHub returns after somebody installs |
+   | **Callback URL** (add **two**, in this order) | 1. `https://YOUR-SITE/api/github/setup`<br>2. `https://YOUR-SITE/api/auth/github/callback` | The first is where GitHub returns after somebody installs; it always uses the first. The second is where it returns after **Continue with GitHub**. Leave the second one out and signing in fails with "redirect_uri is not associated with this application" |
    | **Setup URL** | `https://YOUR-SITE/api/github/setup` | The same address. GitHub uses one or the other depending on the next setting, and Cavix handles both |
    | **Request user authorization (OAuth) during installation** | ✅ **Ticked** | Makes install and sign-in one screen and one click, instead of two |
    | **Redirect on update** | ✅ **Ticked** | When somebody later changes which repositories Cavix can see, Cavix is told straight away instead of finding out hours later |
@@ -212,10 +213,11 @@ must feed in: **App ID (④)**, **Private key (⑤)**, and **Webhook secret (⑥
 6. **Repository permissions** — set exactly these:
    | Permission | Access |
    |------------|--------|
-   | Contents | Read‑only |
+   | Contents | Read and write if you want `@cavixcode fix` to open fix pull requests, otherwise Read‑only |
    | Pull requests | Read and write |
    | Issues | Read and write |
    | Checks | Read and write |
+   | Actions | Read‑only (lets Cavix notice your builds getting slower) |
    | Metadata | Read‑only |
 7. **Subscribe to events:** tick **Pull request**, **Issue comment**,
    **Pull request review comment**, **Installation**, **Installation repositories**,
@@ -299,21 +301,23 @@ so you can **skip them** unless you want to change behavior.
 | Variable | What it controls | What to set / default |
 |----------|------------------|-----------------------|
 | `CAVIX_LLM_PROVIDER` | Which AI vendor | `anthropic` (default), or `selfhosted`, or your GPT/Gemini setup |
-| `CAVIX_LLM_MODEL` | Which model | e.g. `claude-opus-4-8` |
+| `CAVIX_LLM_MODEL` | Which model | e.g. `claude-opus-5` |
 | `CAVIX_SANDBOX_BACKEND` | Where it safely runs code | `local` for your laptop; `docker` if you have Docker |
 | `CAVIX_EDGE_ADDR` | Address the edge listens on | `127.0.0.1:8080` (default fine) |
-| `CAVIX_REDIS_HOST` / `CAVIX_REDIS_PORT` | The queue's location | `127.0.0.1` / `6379`; **omit entirely** to use a built‑in in‑memory queue |
-| `CAVIX_REDIS_ADDR` | Same, for the edge service | `127.0.0.1:6379`, or omit for in‑memory |
+| `CAVIX_REDIS_URL` | Where the queue between the edge and the orchestrator lives | `redis://127.0.0.1:6379` on your laptop, or the one line your Redis provider gives you. **Set the same value on both services** |
+| `CAVIX_REDIS_ADDR`, or `CAVIX_REDIS_HOST` + `CAVIX_REDIS_PORT` | The same thing without a password | `127.0.0.1:6379`. Both services accept either spelling |
 | `CAVIX_CONTROL_PLANE_PORT` | Dashboard web port | `8088` (default) |
 | `CAVIX_ADMIN_EMAILS` | Who gets the founder Admin console | Your email **or** your GitHub login as `@login`. Comma‑separated. **Unset in production = nobody.** If the console doesn't appear, open `/api/auth/me` to see the email Cavix actually stored for you |
 | `CAVIX_FREE_REVIEWS_PER_DAY` | Free‑tier daily limit | a number, your choice |
 | `CAVIX_FREE_REVIEWS_PER_PR` | Free‑tier limit per pull request | `10` (default). Free workspaces cannot raise this themselves |
 | `CAVIX_PAID_REVIEWS_PER_PR` | Paid default per pull request | `50` (default). Paid maintainers change theirs in Review settings |
-| `CAVIX_AIRGAPPED` | Block all internet (offline mode) | `true` only for air‑gapped self‑host |
+| `CAVIX_AIRGAPPED` | Block all internet (offline mode) | `true` only for air‑gapped self‑host, together with `CAVIX_SELFHOSTED_URL` (your own model's address) |
+| `CAVIX_REVIEW_CONCURRENCY` | How many pull requests are reviewed at once | `3` (default). Use `1` on a small server |
 
-> **Redis note for a non‑tech user:** Redis is a small "waiting line" for jobs. You
-> can ignore it entirely at first — if you don't set the Redis variables, Cavix uses
-> a built‑in in‑memory line and just works on one machine.
+> **Redis note for a non‑tech user:** Redis is a small "waiting line" for jobs. The
+> edge puts pull requests in and the orchestrator takes them out, so to review a real
+> pull request you need it, and both have to be pointed at the same one. The website on
+> its own does not use it. On your laptop: `docker run -p 6379:6379 redis`.
 
 ---
 
@@ -345,13 +349,14 @@ offline (air‑gapped) environment. A non‑technical user setting this up shoul
 with an IT person — but here's what each item is.
 
 ### ⑦ Offline license file — `cavix-license.json`
-**What it is:** a signed file that unlocks enterprise features **without any internet
-check.** You (the vendor) generate it for a customer; a customer receives it from
-you. It's referenced during install:
+**What it is:** a signed file that can be checked **without any internet.** You (the
+vendor) generate it for a customer with `@cavix/license`; the customer mounts it during
+install:
 ```bash
 terraform apply -var license_file=./cavix-license.json ...
 ```
-Place the file next to the Terraform config and point `license_file` at it.
+It is optional, and the running services do not check it yet: nothing is locked or
+unlocked by it today.
 
 ### ⑧ Image‑signing key + `COSIGN_PASSWORD` (air‑gapped installs)
 **What it is:** for air‑gapped installs you copy Cavix's container images into your
@@ -368,36 +373,67 @@ These are generated by you, not fetched from a website.
 ## PART 6 — Putting it all together (copy‑paste starter blocks)
 
 ### ▶ Level B — quick test on one of your own repos (PowerShell)
+
+Four windows, all in `C:\Users\aryan\Videos\CavixCode`. Each one stays open.
 ```powershell
-# 1) The AI key
-$env:CAVIX_LLM_API_KEY = "sk-ant-...."
-$env:CAVIX_LLM_MODEL   = "claude-sonnet-4-6"
+# --- Window 1: the waiting line (needs Docker) ---
+docker run -p 6379:6379 redis
 
-# 2) Your GitHub personal token (read/post on the test repo)
+# --- Window 2: the edge, which hears about pull requests ---
+cd services/edge
+$env:CAVIX_WEBHOOK_SECRET = "any-long-random-text"
+$env:CAVIX_EDGE_ADDR      = "127.0.0.1:8080"
+$env:CAVIX_REDIS_URL      = "redis://127.0.0.1:6379"
+go run ./cmd/edge
+
+# --- Window 3: pass GitHub's messages to your laptop (PART 4) ---
+smee --url https://smee.io/YOUR-CHANNEL --target http://127.0.0.1:8080/webhook
+
+# --- Window 4: the orchestrator, which writes the review ---
+$env:CAVIX_LLM_API_KEY  = "sk-ant-...."
 $env:CAVIX_GITHUB_TOKEN = "github_pat_...."
-
-# 3) Run it (from the project root: C:\Users\aryan\Videos\CavixCode)
+$env:CAVIX_REDIS_URL    = "redis://127.0.0.1:6379"
+$env:CAVIX_SANDBOX_BACKEND = "local"
 npm run orchestrator
 ```
-Then open a Pull Request in that repo and watch Cavix comment.
+Then tell GitHub where to send messages. On your test repo: **Settings → Webhooks →
+Add webhook**, Payload URL = your smee address, Content type = `application/json`,
+Secret = the same text as `CAVIX_WEBHOOK_SECRET`, and under **Let me select individual
+events** tick **Pull requests** and **Issue comments**.
+
+Open a Pull Request in that repo and watch Cavix comment.
 
 ### ▶ Level C — production GitHub App (PowerShell)
+
+This is the same set of services your host would run. `render.yaml` or
+[deploy/oracle](deploy/oracle/README.md) does it for you; by hand it is:
 ```powershell
+# --- The website ---
+$env:CAVIX_SESSION_SECRET = "long-random-1"
+$env:CAVIX_SECRET_KEY     = "long-random-2"          # never change it afterwards
+$env:CAVIX_INTERNAL_TOKEN = "long-random-3"          # the same on all three
+$env:DATABASE_URL         = "postgres://..."
+$env:CAVIX_GITHUB_CLIENT_ID     = "Iv23...."
+$env:CAVIX_GITHUB_CLIENT_SECRET = "...."
+$env:CAVIX_GITHUB_APP_SLUG      = "cavixcode"
+npm run control-plane
+
 # --- Edge service window ---
-$env:CAVIX_WEBHOOK_SECRET = "the-exact-secret-from-github"
-$env:CAVIX_BOT_HANDLE     = "cavixcode"
-$env:CAVIX_EDGE_ADDR      = "127.0.0.1:8080"
+$env:CAVIX_WEBHOOK_SECRET    = "the-exact-secret-from-github"
+$env:CAVIX_REDIS_URL         = "redis://127.0.0.1:6379"
+$env:CAVIX_CONTROL_PLANE_URL = "http://127.0.0.1:8088"
+$env:CAVIX_INTERNAL_TOKEN    = "long-random-3"
 # (in services/edge)  go run ./cmd/edge
 
 # --- Orchestrator window ---
-$env:CAVIX_APP_ID          = "123456"
-$env:CAVIX_APP_PRIVATE_KEY = Get-Content "C:\Users\aryan\Downloads\cavix....private-key.pem" -Raw
-$env:CAVIX_WEBHOOK_SECRET  = "the-exact-secret-from-github"
-$env:CAVIX_BOT_HANDLE      = "cavixcode"
-$env:CAVIX_LLM_API_KEY     = "sk-ant-...."
-$env:CAVIX_LLM_MODEL       = "claude-opus-4-8"
-# npm run orchestrator
+$env:CAVIX_APP_ID            = "123456"
+$env:CAVIX_APP_PRIVATE_KEY   = Get-Content "C:\Users\aryan\Downloads\cavix....private-key.pem" -Raw
+$env:CAVIX_REDIS_URL         = "redis://127.0.0.1:6379"
+$env:CAVIX_CONTROL_PLANE_URL = "http://127.0.0.1:8088"
+$env:CAVIX_INTERNAL_TOKEN    = "long-random-3"
+npm run orchestrator
 ```
+No AI key here: each workspace adds its own on the **AI & BYOK** page.
 
 ---
 
@@ -410,13 +446,13 @@ $env:CAVIX_LLM_MODEL       = "claude-opus-4-8"
 | ② | `CAVIX_GITHUB_TOKEN` | B | github.com → Settings → Developer settings → Fine‑grained token | Orchestrator window |
 | ④ | `CAVIX_APP_ID` | C | Shown on your GitHub App's page | Orchestrator window |
 | ⑤ | `CAVIX_APP_PRIVATE_KEY` | C | GitHub App page → Generate private key (`.pem`) → its contents | Orchestrator window |
-| ⑥ | `CAVIX_WEBHOOK_SECRET` | B/C | You invent it; paste same string in GitHub App **and** here | Edge + Orchestrator |
-| — | `CAVIX_BOT_HANDLE` | C | Your App's name, lowercased | Edge + Orchestrator |
+| ⑥ | `CAVIX_WEBHOOK_SECRET` | B/C | You invent it; paste same string in GitHub **and** here | Edge window |
+| — | `CAVIX_BOT_HANDLE` | C | Your App's name, lowercased | Edge window |
+| — | `CAVIX_REDIS_URL` | B/C | `docker run -p 6379:6379 redis`, or a Redis provider | Edge + Orchestrator |
 | — | Webhook URL | C | Your server, or smee.io (testing) | GitHub App settings |
 | ⑦ | `cavix-license.json` | D | Vendor‑generated license file | Terraform `-var license_file` |
 | ⑧ | `cosign.key` + `COSIGN_PASSWORD` | D | Your IT creates with `cosign` | `deploy/sign-images.sh` |
 
-**Bottom line:** to review real PRs you truly only need **two** things to start —
-an **AI key ①** and a **GitHub token ② (or the App ③)**. Everything else has a safe
-default or is only for advanced self‑hosting.
+**Bottom line:** the only two things you have to go and **get** are an **AI key ①** and a
+**GitHub token ② (or the App ③)**. The rest you invent, or run with one command.
 ```

@@ -164,7 +164,7 @@ export class GitHubAppTokenProvider implements TokenProvider {
   constructor(opts: GitHubAppOptions) {
     this.appId = String(opts.appId ?? "").trim();
     this.privateKey = normalizePrivateKey(opts.privateKey ?? "");
-    this.baseUrl = opts.baseUrl ?? "https://api.github.com";
+    this.baseUrl = opts.baseUrl || "https://api.github.com";
     this.fetchImpl = timedFetch(opts.fetchImpl ?? fetch);
     this.userAgent = opts.userAgent ?? "cavix-orchestrator";
     this.logger = opts.logger;

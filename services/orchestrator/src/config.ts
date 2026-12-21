@@ -46,7 +46,7 @@ export interface OrchestratorConfig {
 // Key Value) give a single URL like rediss://default:password@host:port — support that
 // AND discrete CAVIX_REDIS_* vars. Password + TLS are required over the public internet.
 export function resolveRedis(env: NodeJS.ProcessEnv): RedisConfig {
-  const url = env.CAVIX_REDIS_URL ?? env.REDIS_URL;
+  const url = env.CAVIX_REDIS_URL || env.REDIS_URL;
   if (url) {
     try {
       const u = new URL(url);
@@ -61,9 +61,13 @@ export function resolveRedis(env: NodeJS.ProcessEnv): RedisConfig {
       // fall through to discrete vars if the URL is malformed
     }
   }
+  // CAVIX_REDIS_ADDR ("host:port") is the edge's spelling of the same thing. One
+  // name working on one service and being ignored by the other is a queue with a
+  // writer and no reader.
+  const [addrHost, addrPort] = (env.CAVIX_REDIS_ADDR || "").split(":");
   return {
-    host: env.CAVIX_REDIS_HOST ?? "127.0.0.1",
-    port: Number(env.CAVIX_REDIS_PORT ?? "6379"),
+    host: env.CAVIX_REDIS_HOST || addrHost || "127.0.0.1",
+    port: Number(env.CAVIX_REDIS_PORT || addrPort || "6379"),
     username: env.CAVIX_REDIS_USERNAME || undefined,
     password: env.CAVIX_REDIS_PASSWORD || undefined,
     tls: env.CAVIX_REDIS_TLS === "true",
@@ -80,13 +84,13 @@ export function resolveRedis(env: NodeJS.ProcessEnv): RedisConfig {
  * in CAVIX_APP_PRIVATE_KEY itself, since that mix-up is easy to make.
  */
 export function resolvePrivateKey(env: NodeJS.ProcessEnv, readFile = defaultReadFile): string {
-  const file = env.CAVIX_APP_PRIVATE_KEY_FILE ?? env.CAVIX_GITHUB_APP_PRIVATE_KEY_FILE ?? "";
+  const file = env.CAVIX_APP_PRIVATE_KEY_FILE || env.CAVIX_GITHUB_APP_PRIVATE_KEY_FILE || "";
   if (file) {
     const contents = readFile(file);
     if (contents) return contents;
   }
   const inline =
-    env.CAVIX_APP_PRIVATE_KEY ?? env.CAVIX_GITHUB_APP_PRIVATE_KEY ?? env.GITHUB_APP_PRIVATE_KEY ?? "";
+    env.CAVIX_APP_PRIVATE_KEY || env.CAVIX_GITHUB_APP_PRIVATE_KEY || env.GITHUB_APP_PRIVATE_KEY || "";
   // A path pasted where the key was expected: read it rather than failing.
   //
   // The test must be strict. Base64 uses "/" as a character, so "contains a
@@ -115,22 +119,25 @@ function defaultReadFile(path: string): string {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): OrchestratorConfig {
-  const org = env.CAVIX_ORG ?? "default";
-  const provider = env.CAVIX_LLM_PROVIDER ?? "anthropic";
-  const model = env.CAVIX_LLM_MODEL ?? DEFAULT_MODEL;
-  const apiKey = env.CAVIX_LLM_API_KEY ?? env.ANTHROPIC_API_KEY ?? "";
+  const org = env.CAVIX_ORG || "default";
+  const airgapped = env.CAVIX_AIRGAPPED === "true";
+  const provider = airgapped ? "selfhosted" : env.CAVIX_LLM_PROVIDER || "anthropic";
+  const model = env.CAVIX_LLM_MODEL || DEFAULT_MODEL;
+  const apiKey = airgapped
+    ? env.CAVIX_LOCAL_MODEL_TOKEN || env.CAVIX_LLM_API_KEY || "local"
+    : env.CAVIX_LLM_API_KEY || env.ANTHROPIC_API_KEY || "";
 
   return {
     redis: resolveRedis(env),
-    stream: env.CAVIX_STREAM_KEY ?? "cavix:reviewjobs",
-    group: env.CAVIX_STREAM_GROUP ?? "cavix-orchestrator",
-    consumer: env.CAVIX_CONSUMER_NAME ?? "orchestrator-1",
+    stream: env.CAVIX_STREAM_KEY || "cavix:reviewjobs",
+    group: env.CAVIX_STREAM_GROUP || "cavix-orchestrator",
+    consumer: env.CAVIX_CONSUMER_NAME || "orchestrator-1",
     github: {
-      token: env.CAVIX_GITHUB_TOKEN ?? "",
-      baseUrl: env.CAVIX_GITHUB_API ?? "https://api.github.com",
+      token: env.CAVIX_GITHUB_TOKEN || "",
+      baseUrl: env.CAVIX_GITHUB_API || "https://api.github.com",
       // Accept the documented names and the common GitHub-ecosystem aliases, so a
       // value pasted under either name works instead of failing silently.
-      appId: env.CAVIX_APP_ID ?? env.CAVIX_GITHUB_APP_ID ?? env.GITHUB_APP_ID ?? "",
+      appId: env.CAVIX_APP_ID || env.CAVIX_GITHUB_APP_ID || env.GITHUB_APP_ID || "",
       privateKey: resolvePrivateKey(env),
     },
     gateway: {

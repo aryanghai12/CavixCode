@@ -9,7 +9,10 @@ FROM node:24-alpine
 # git: the orchestrator shells out to it to fetch the diff of a pull request.
 # The sandbox "local" backend runs candidate tests with the tools present here,
 # so this is also the floor of what a reviewed repo can be tested against.
-RUN apk add --no-cache git ca-certificates tini
+# Python is here for that reason: with Node alone, every finding in a Python
+# repository came back "could not be run" and none was ever proven.
+RUN apk add --no-cache git ca-certificates tini python3 py3-pytest \
+  && { command -v python >/dev/null || ln -s python3 /usr/bin/python; }
 
 WORKDIR /app
 

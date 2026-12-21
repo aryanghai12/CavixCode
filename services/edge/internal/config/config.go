@@ -95,6 +95,10 @@ func Load() (Config, error) {
 		c.RedisTLS = u.Scheme == "rediss"
 	} else {
 		c.RedisAddr = os.Getenv("CAVIX_REDIS_ADDR")
+		// The orchestrator's spelling of the same thing.
+		if host := os.Getenv("CAVIX_REDIS_HOST"); c.RedisAddr == "" && host != "" {
+			c.RedisAddr = net.JoinHostPort(host, getenv("CAVIX_REDIS_PORT", "6379"))
+		}
 		c.RedisUsername = os.Getenv("CAVIX_REDIS_USERNAME")
 		c.RedisPassword = os.Getenv("CAVIX_REDIS_PASSWORD")
 		c.RedisTLS = os.Getenv("CAVIX_REDIS_TLS") == "true"

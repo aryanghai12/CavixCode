@@ -5,7 +5,7 @@
   "description": "Cavix — AI code review that proves its findings before it speaks.",
   "type": "module",
   "engines": {
-    "node": ">=22.7"
+    "node": ">=22.18"
   },
   "workspaces": [
     "packages/*",

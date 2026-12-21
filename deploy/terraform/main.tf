@@ -5,8 +5,10 @@
 terraform {
   required_version = ">= 1.5"
   required_providers {
-    kubernetes = { source = "hashicorp/kubernetes", version = ">= 2.30" }
-    helm       = { source = "hashicorp/helm", version = ">= 2.14" }
+    kubernetes = { source = "hashicorp/kubernetes", version = "~> 2.30" }
+    # Below 3.0 on purpose: that release changed `set` and `kubernetes` from
+    # blocks to attributes, and an open-ended version picks it up unasked.
+    helm = { source = "hashicorp/helm", version = "~> 2.14" }
   }
 }
 
@@ -27,13 +29,25 @@ resource "kubernetes_namespace" "cavix" {
   }
 }
 
-# License secret (offline Ed25519 license file) — never leaves the cluster.
+# The offline license file, when there is one. It never leaves the cluster.
 resource "kubernetes_secret" "license" {
+  count = var.license_file == "" ? 0 : 1
   metadata {
     name      = "cavix-license"
     namespace = kubernetes_namespace.cavix.metadata[0].name
   }
   data = { "license.json" = file(var.license_file) }
+}
+
+# Everything secret the services read: see secretName in the chart's values.yaml
+# for the list. Terraform keeps these in its state, so the state has to be stored
+# somewhere encrypted.
+resource "kubernetes_secret" "cavix" {
+  metadata {
+    name      = "cavix-secrets"
+    namespace = kubernetes_namespace.cavix.metadata[0].name
+  }
+  data = var.secrets
 }
 
 resource "helm_release" "cavix" {
@@ -58,5 +72,11 @@ resource "helm_release" "cavix" {
     value = var.served_model
   }
 
-  depends_on = [kubernetes_secret.license]
+  set {
+    name  = "publicUrl"
+    value = var.public_url
+  }
+  values = var.extra_values
+
+  depends_on = [kubernetes_secret.license, kubernetes_secret.cavix]
 }

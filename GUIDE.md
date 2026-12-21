@@ -85,7 +85,7 @@ It is **model‑agnostic** (works with Claude, GPT, Gemini, or your own AI),
 
 ---
 
-## 2. How it works (the 13‑stage pipeline)
+## 2. How it works (the 13-stage pipeline)
 
 A code change (a "Pull Request") flows through these stages. Each is a real part of
 the software in this project. You don't have to memorize this — it's here so you can
@@ -136,7 +136,7 @@ packages/
   agents/          Stage 8 — the 7 specialist AI reviewers
   adjudicator/     Stage 9 — merge, vote, filter
   verifier/        Stage 10 — the proof engine (the moat)
-  platforms/       Stage 11 — GitHub/GitLab/Bitbucket/Azure connectors
+  differ/          An exact diff, for Azure DevOps, which does not send one
   learning/        Stage 12 — learning from accept/reject
   zero-retention/  Stage 13 — proving no code is kept
   pipeline/        Wires all the stages into one review
@@ -151,7 +151,7 @@ packages/
 eval/              The quality scorecard (precision/recall/F1 + benchmarks)
 deploy/            Install files for running on your own servers
 docs/compliance/   Security & compliance documents
-editors/           VS Code + JetBrains editor plugins
+editors/           The VS Code extension (JetBrains is a descriptor only, no code yet)
 scripts/           Extra demo scripts
 ```
 
@@ -169,7 +169,7 @@ Everything else in the "Needed for" column below is optional.
 
 | Program | Version | What it's for | Do I need it? |
 |---------|---------|---------------|---------------|
-| **Node.js** | 24 or newer (22.7+ works) | Runs most of Cavix, the tests, and the demos | **Yes** |
+| **Node.js** | 24 or newer (22.18+ works) | Runs most of Cavix, the tests, and the demos | **Yes** |
 | **Go** | 1.26 or newer | Runs the fast front‑door service | **Yes** (only if you build the edge) |
 | **Git** | any | Downloading the project | **Yes** (probably already installed) |
 | Docker | 28+ | Only for real databases or the Docker sandbox | Optional |
@@ -216,7 +216,7 @@ install — redo its step and remember to reopen PowerShell.
 
 ---
 
-## 5. Install Cavix (one‑time setup)
+## 5. Install Cavix (one-time setup)
 
 ### Step 5.1 — Go to the project folder
 
@@ -240,7 +240,7 @@ npm install
 should see:** a few lines ending with something like `added N packages`. It takes a
 few seconds. (A `warn` message or two is normal and safe to ignore.)
 
-### Step 5.3 — Build the fast front‑door service
+### Step 5.3 — Build the fast front-door service
 
 ```powershell
 cd services/edge
@@ -266,7 +266,7 @@ software runs on itself.
 npm test
 ```
 
-**What this does:** runs ~173 automatic checks across the whole project (no internet,
+**What this does:** runs more than a thousand automatic checks across the whole project (no internet,
 no database, no keys). **What you should see:** lots of lines scrolling by, then a
 summary near the bottom with **`fail 0`**. If you see `pass` numbers and `fail 0`,
 **everything works.** It takes a few seconds.
@@ -381,8 +381,8 @@ window open. To confirm it's alive, open a browser to `http://127.0.0.1:8080/hea
 ### 8c. The orchestrator (Stage 1 — the conductor that runs the review)
 
 > **You do NOT need this for a trial.** The orchestrator is the *background engine*
-> that reviews real GitHub pull requests. It needs **Redis** (a job queue) running, or
-> it exits with `ECONNREFUSED …:6379`. If you just want the website org owners log into,
+> that reviews real GitHub pull requests. It needs **Redis** (a job queue) running;
+> without one it stays up, says so in its log, and keeps trying. If you just want the website org owners log into,
 > run **`npm run control-plane`** (§8d) — it needs no Redis, no orchestrator, and no
 > keys (owners add their AI key on the site). Only set this up when you want Cavix to
 > post reviews on real PRs.
@@ -419,7 +419,7 @@ isn't running — start it with the `docker run` line above.
 > That single var sets host, port, username, password, and TLS. (Or set
 > `CAVIX_REDIS_PASSWORD` / `CAVIX_REDIS_USERNAME` / `CAVIX_REDIS_TLS=true` separately.)
 
-### 8d. The web app / control‑plane (the full site: login, dashboard, BYOK)
+### 8d. The web app / control-plane (the full site: login, dashboard, BYOK)
 ```powershell
 npm run control-plane        # runs the whole website at http://127.0.0.1:8088
 ```
@@ -434,11 +434,11 @@ production deployment is in **[section 8D](#8d-deploy-to-production-hand-it-to-o
 > sign in with the seeded demo account — email `demo@cavix.dev`, password `cavixdemo`.
 > You'll land in a populated dashboard.
 
-### 8e. The in‑editor review server (for the VS Code / JetBrains plugins)
+### 8e. The in-editor review server (for the VS Code extension)
 ```powershell
 npm run ide-server           # runs at http://127.0.0.1:7077
 ```
-The editor plugins send your open files to this and get instant review notes back,
+The VS Code extension sends your files to this and get instant review notes back,
 **before** a PR even exists.
 
 ---
@@ -483,6 +483,7 @@ passes instead of one permanent password. Much safer than a personal login.
    | Pull requests | Read & write | to post reviews + inline comments |
    | Issues | Read & write | to receive/post PR comments and add the 👀/🚀 reactions (`@cavixcode` commands) |
    | Checks | Read & write | the ✓/✗ Cavix status mark on the PR |
+   | Actions | Read | your build history, so Cavix can say when builds are getting slower |
    | Metadata | Read | required basic access |
 6. **Subscribe to events:** tick **Pull request**, **Issue comment**,
    **Pull request review comment** (optional), **Installation**, and
@@ -607,7 +608,7 @@ Posts a status mark: ✓ pass, or ✗ if a serious problem is present
 On the **next push** to the same PR, Cavix does an **incremental** review — it only
 comments on the new changes and never repeats a comment it already made.
 
-### Step 5 — The `@cavix` commands (chat / on‑demand control)
+### Step 5 — The `@cavix` commands (chat / on-demand control)
 
 Anyone with **write access** to the repo can type a comment on the PR to control
 Cavix. The `@name` you use is your app's name.
@@ -620,6 +621,7 @@ Cavix. The `@name` you use is your app's name.
 | `@cavixcode pause` | Stops automatic reviews on this PR. |
 | `@cavixcode resume` | Turns automatic reviews back on. |
 | `@cavixcode summary` | Rewrites the PR summary/overview. |
+| `@cavixcode fix` | Opens one **draft** pull request that applies the suggested fixes, and says which of them the sandbox proved. Needs the App's **Contents: Read & write** permission. |
 | `@cavixcode help` | Posts the list of commands. |
 | `@cavixcode <any question>` | Free‑text Q&A about the PR (chat). |
 
@@ -665,7 +667,7 @@ You can watch every delivery GitHub attempted at **GitHub App → Advanced → R
 Deliveries** — that page alone tells you whether the problem is before or after
 GitHub.
 
-### Step 6 — Per‑repo configuration (`.cavix.yaml`)
+### Step 6 — Per-repo configuration (`.cavix.yaml`)
 
 Teams fine‑tune Cavix by adding a small text file named `.cavix.yaml` (or
 `.cavix.json`) to the top of their repo — no dashboard needed. Example, with every
@@ -675,7 +677,7 @@ line explained:
 # .cavix.yaml — a settings file you put in the repo
 autoReview: true              # review automatically when a PR opens or updates
 reviewDraftPRs: false         # skip PRs still marked as "draft"
-tone: concise                 # how wordy the comments are ("concise" or "detailed")
+tone: concise                 # concise, detailed, educational, assertive or chill
 pathFilters:
   include:                    # if set, ONLY these folders are reviewed
     - "src/**"
@@ -686,23 +688,27 @@ pathFilters:
 agents:
   disabled:                   # turn off specific reviewers by name
     - standards
-policy:
-  enabled: false              # the plain-English rules gate (off by default)
+preMergeChecks:               # plain-English rules (off by default)
+  enabled: true
+  rules:
+    - "Disallow calls to console.log"
 failOn:                       # which severities make the ✓/✗ mark FAIL (can block merge)
   - critical
 ```
 (`**` means "any folder underneath." So `src/**` means "everything inside the `src`
-folder.") If the file is absent, sensible defaults apply and generated/build folders
-are skipped automatically.
+folder.")
+
+Whatever the file sets **overrides the dashboard for that repo**, and whatever it leaves
+out keeps the dashboard's value. Cavix reads it from the branch being merged **into**, so
+a pull request cannot loosen the rules it is about to be judged by.
 
 ### Step 7 — Make Cavix a required check (block risky merges)
 
 Cavix appears in the pull request's **Checks** box, next to your CI, under the
 name **`Cavix Review`**. It opens as *in progress* the moment the job is picked
 up, so a reviewer can see Cavix working before there is anything to read, and it
-closes when the review is posted. Expand it and you get the same Review Scope &
-Effort table the review comment opens with, plus a **Details** link straight to
-the review.
+closes when the review is posted. Expand it and you get the count at each severity
+and a link to every finding.
 
 What it concludes, and why:
 
@@ -745,7 +751,7 @@ Everything below is **built and tested** in this project.
 | Repo settings file | ✅ (`.coderabbit.yaml`) | ✅ (`.cavix.yaml`/`.json`) |
 | Folder/file filters | ✅ | ✅ |
 | Status check / merge gate | ✅ | ✅ |
-| Works with GitLab/Bitbucket/Azure too | partial | ✅ (all four) |
+| Works with GitLab/Bitbucket/Azure too | partial | ✅ (all of them, self‑hosted editions included) |
 | Learns your team's preferences | ✅ | ✅ |
 | **Proves findings by recreating them in a sandbox** | ❌ | ✅ **(the moat)** |
 | **Generates a real proof‑of‑concept for security holes** | ❌ | ✅ |
@@ -787,7 +793,7 @@ The app seeds a demo workspace so it's not empty. Click **Log in** (top‑right)
 
 You land in a fully populated dashboard. (You can also click **Sign up** to create a
 brand‑new workspace — the first person to sign up for an organization becomes its
-**owner**.)
+**owner**, and everybody after that joins with an invite link from the **Team** page.)
 
 ### The pages (what an org owner sees)
 
@@ -803,7 +809,7 @@ brand‑new workspace — the first person to sign up for an organization become
 | **AI & BYOK** | The heart of "bring your own key": pick the provider (Anthropic / OpenAI / Google / self‑hosted) and model, and paste your API key. The key is **encrypted at rest** and only a **fingerprint** is ever shown again. |
 | **Review settings** | Everything the owner controls about how reviews run — see the table below. |
 | **Integrations** | Source control (GitHub connected; GitLab/Bitbucket/Azure adapters) plus chat/issue trackers (Slack/Jira/Linear). |
-| **Team** | Members and their roles (owner / admin / reviewer / member). Owners/admins can change roles. |
+| **Team** | Members and their roles (owner / admin / reviewer / member). Owners and admins change roles, remove people, and create the **invite link** teammates join with. Knowing a workspace's name does not get anybody in. |
 | **Plan & billing** | The current plan and upgrade options, driven by the **single pricing source** shared with the marketing site (wire Stripe for real charging — see §8D). |
 | **Proven catches** | The public feed of execution‑verified findings that opted‑in public repos chose to share. |
 | **Docs** (`/docs`) | Public documentation: getting started, `@cavix` commands, PR summaries, tone, `.cavix.yaml`, pre‑merge checks, BYOK, self‑host, security. |
@@ -817,13 +823,13 @@ before each review — nothing here is a deploy‑time decision or a file someon
 |---------|---------|----------------------------------------|
 | **Auto‑review / review drafts** | on / off | Whether Cavix reviews on open + every push, and whether drafts count. |
 | **Execution‑grounded verification** | **on** | Reproduce each significant finding by running your code in a sealed, network‑less sandbox before posting it, and **drop the ones that don't reproduce**. Off is faster and cheaper, but every finding becomes a claim instead of a fact. |
-| **Summary in the PR description** | **on** | The summary + file‑by‑file walkthrough are written into the PR description, below whatever the author wrote. Off keeps them in the review comment. |
+| **Summary in the PR description** | **on** | A short list of what the change brings is written into the PR description, below whatever the author wrote. Off keeps it in the walkthrough comment. |
 | **Comment tone** | concise | How Cavix writes (concise / detailed / educational / assertive / chill). |
 | **Let Cavix request changes** | **off** | Post the review as **Request changes** instead of a comment, which blocks merge on a protected branch. Cavix never blocks your team unless you switch this on. |
 | **Blocking severities** | critical | Which severities count as a failure — only applies while the switch above is on. |
 | **Path filters** | exclude minified/generated/vendor | Which files get reviewed at all. |
 | **Pre‑merge checks** | **off** | Plain‑English org rules, compiled into deterministic checks that run over the files a PR changes. See below. |
-| **Review comment structure** | all on | Which parts get posted: summary, changed‑files walkthrough, size & review‑effort, inline findings (off moves every explanation into the review comment), and the verification proof block. **Sample review** previews the result live. Sequence diagrams and issue linking are marked *soon* — they are not built yet, so their switches are disabled rather than pretending. |
+| **Review comment structure** | all on | Which parts get posted: summary, changed‑files table, call‑flow diagram, review effort, inline findings (off moves every explanation into the review comment), and the verification proof. **Sample review** previews the result live. Labels and issue linking are marked *soon* — they are not built yet, so that switch is disabled rather than pretending. |
 
 **Pre‑merge checks** deserve a note. You type a sentence; Cavix compiles it into a
 deterministic check — no model gets a vote on whether it passed, which is the whole point
@@ -912,15 +918,19 @@ The flow from the **Repositories** page:
 - **Live mode:** set the four env vars below and it uses **real GitHub** — real login,
   real orgs, real repos.
 
-**To turn on real GitHub sign‑in** (one‑time), create a GitHub **OAuth App** at
-**github.com → Settings → Developer settings → OAuth Apps → New OAuth App** with the
-callback URL `https://<your-site>/api/auth/github/callback`, then set:
+**To turn on real GitHub sign‑in** (one‑time), use the **same GitHub App** you made in
+[section 8B](#8b-go-live-on-github-production-github-app--cavix-commands). Copy its
+**Client ID**, generate a **client secret** on the same page, and set:
 ```powershell
-$env:CAVIX_GITHUB_OAUTH_CLIENT_ID = "Iv1...."       # from the OAuth App
-$env:CAVIX_GITHUB_OAUTH_CLIENT_SECRET = "...."       # from the OAuth App
-$env:CAVIX_PUBLIC_URL = "https://app.yourdomain.com" # your site's public URL
-$env:CAVIX_GITHUB_APP_SLUG = "cavix"                 # your GitHub App's name (for the Install button)
+$env:CAVIX_GITHUB_CLIENT_ID     = "Iv23...."          # from the GitHub App
+$env:CAVIX_GITHUB_CLIENT_SECRET = "...."              # from the GitHub App
+$env:CAVIX_PUBLIC_URL = "https://app.yourdomain.com"  # your site's public URL
+$env:CAVIX_GITHUB_APP_SLUG = "cavix"                  # your GitHub App's name (for the Install button)
 ```
+Do not make a separate *OAuth App* for this. GitHub will sign people in with one, but it
+cannot list which repositories the App was installed on, so the Repositories page stays
+empty.
+
 GitLab / Bitbucket / Azure appear in the connect UI as "soon" — the same repo‑browser
 pattern extends to each once you add that provider's OAuth (the code is structured for it).
 
@@ -1001,32 +1011,32 @@ Four things run in production:
 3. **orchestrator** — runs the actual review pipeline and posts results.
 4. **Data stores** — **Postgres** (durable data) and **Redis** (the job queue).
 
-> **Important honesty note:** in this repo the control‑plane and orchestrator use
-> **in‑memory** stores (great for trials and demos — they "just run"). For a real
-> multi‑day production deployment you swap those for **Postgres/Redis** so data
-> survives a restart. The code is written behind interfaces exactly so this swap is a
-> config change, not a rewrite. For a **short pilot/trial**, the in‑memory version is
-> genuinely fine — just know that a restart clears data.
+> **Set `DATABASE_URL`.** With it, everything on the website (accounts, settings, keys,
+> reviews) is saved to Postgres and survives a restart. Without it the site keeps
+> everything in memory, which is fine for a demo and loses the lot when it restarts.
 
 ---
 
-### Path A0 — FREE one‑click deploy (the fastest way to go live, $0)
+### Path A0 — FREE one-click deploy (the fastest way to go live, $0)
 
 The repo ships a **`render.yaml` blueprint** that provisions the **whole product** on
 Render's **free** plan: the **website**, the **edge** (webhook receiver), the
-**orchestrator** (review engine), a **Redis** queue, and a **Postgres** database — all
-wired together automatically.
+**orchestrator** (review engine) and a **Redis** queue. You bring the **Postgres**
+database, because Render's free one expires.
 
-1. **Push the repo to GitHub** (see Step A1 below if it isn't there yet).
+1. **Push the repo to GitHub** (see Step A1 below if it isn't there yet), and create a
+   free Postgres at **[neon.tech](https://neon.tech)**. Copy its *pooled* connection string.
 2. Go to **https://render.com** → sign up (use your GitHub account) → **New + →
    Blueprint** → pick your repo → **Apply**.
-3. Render reads `render.yaml`, creates all five components, **auto‑generates** the
-   secrets, and **auto‑wires** `DATABASE_URL`, the Redis URL, and the shared
-   `CAVIX_INTERNAL_TOKEN` between services.
+3. Render reads `render.yaml`, creates the four components, and **auto‑wires** the Redis
+   URL, the webhook secret and the shared `CAVIX_INTERNAL_TOKEN` between services.
 4. Fill in the few values it can't generate (each service's **Environment** tab):
-   - **cavix:** `CAVIX_ADMIN_EMAILS` = your email, or your GitHub login as `@login`
+   - **cavix:** `DATABASE_URL` = the Neon string. `CAVIX_SESSION_SECRET` and
+     `CAVIX_SECRET_KEY` = two different long random strings, set **once** and kept
+     somewhere safe. `CAVIX_ADMIN_EMAILS` = your email, or your GitHub login as `@login`
      (founder Admin console). Prefer the `@login` form: see §8E for why an email can
      silently fail to match.
+   - **cavix‑edge:** `CAVIX_CONTROL_PLANE_URL` = the **cavix** service URL.
    - **cavix‑orchestrator:** `CAVIX_CONTROL_PLANE_URL` = the **cavix** service URL;
      `CAVIX_APP_ID` + `CAVIX_APP_PRIVATE_KEY` from your GitHub App ([§8B](#8b-go-live-on-github-production-github-app--cavix-commands)).
 5. In your **GitHub App** settings, set the **Webhook URL** to the **cavix‑edge** URL
@@ -1044,12 +1054,10 @@ wired together automatically.
 > **Free‑tier facts (so nothing surprises you):**
 > - Free web services **spin down after ~15 minutes idle** and **cold‑start**
 >   (~30–60s) on the next request. Fine for a trial; a plan bump keeps them always‑on.
-> - **Data persists** via the auto‑wired Postgres (`DATABASE_URL`), so accounts and
+> - **Data persists** in the Postgres you set as `DATABASE_URL`, so accounts and
 >   reviews **survive restarts/redeploys**.
-> - Render's free **Postgres and Redis are time‑limited**; for unlimited free, swap in
->   **Neon/Supabase** (Postgres → `DATABASE_URL`) or **Upstash** (Redis → set each
->   service's `CAVIX_REDIS_URL` to the `rediss://…` string). Both are supported now
->   (password + TLS).
+> - Render's free **Redis is time‑limited**; for unlimited free, swap in **Upstash** and
+>   set each service's `CAVIX_REDIS_URL` to its `rediss://…` string.
 > - Don't rotate `CAVIX_SECRET_KEY` or previously‑saved BYOK keys can't be decrypted.
 
 The manual steps below (Path A) are the website done by hand, or for Railway/Fly.
@@ -1069,8 +1077,10 @@ like CodeRabbit. Create it (~5 min):
 1. **GitHub → Settings → Developer settings → GitHub Apps → New GitHub App**
    (full permission list in [§8B](#8b-go-live-on-github-production-github-app--cavix-commands)).
 2. Set these URLs (use your site, e.g. `https://cavix.onrender.com`):
-   - **Callback URL:** `https://<site>/api/auth/github/callback`  ← sign‑in
-   - **Setup URL:** `https://<site>/app`  and tick **Redirect on update** ← returns users
+   - **Callback URL:** add both `https://<site>/api/github/setup` **and**
+     `https://<site>/api/auth/github/callback`, in that order. The first is used after an
+     install, the second for sign‑in ([SETUP_KEYS.md](SETUP_KEYS.md) § 4b says why)
+   - **Setup URL:** `https://<site>/api/github/setup`  and tick **Redirect on update** ← returns users
      to the dashboard after they install
    - **Webhook URL:** `https://<edge-site>/webhook` (the **cavix‑edge** service)
 3. Note the **App ID**, generate a **private key** (`.pem`) and a **client secret**, and
@@ -1153,7 +1163,7 @@ CAVIX_SESSION_SECRET     = <long random string>     # required: signs login cook
 CAVIX_SECRET_KEY         = <another long random>     # required: encrypts stored BYOK keys
 CAVIX_ADMIN_EMAILS       = @your-github-login         # so you get the Admin console (email also works)
 CAVIX_LLM_PROVIDER       = anthropic                  # OPTIONAL: default shown to new orgs
-CAVIX_LLM_MODEL          = claude-sonnet-4-6          # OPTIONAL: default model for new orgs
+CAVIX_LLM_MODEL          = claude-opus-5          # OPTIONAL: default model for new orgs
 ```
 > **No AI key here.** You do **not** put any `..._API_KEY` on the website. Each org adds
 > its own key on the **AI & BYOK** page after signing up (that's the whole BYOK point) —
@@ -1181,62 +1191,43 @@ the same way (two more Node/Go services) and add the GitHub App keys from
 
 ### Path B — Docker (one container, any server/VPS)
 
-If you have a server (DigitalOcean, AWS EC2, Hetzner, etc.) or just prefer containers,
-this bundles the control‑plane into one image. Create this file at the repo root:
-
-```dockerfile
-# Dockerfile
-FROM node:24-alpine
-WORKDIR /app
-COPY package*.json ./
-COPY packages ./packages
-COPY services ./services
-COPY eval ./eval
-RUN npm install --omit=dev
-ENV CAVIX_CONTROL_PLANE_PORT=8088
-EXPOSE 8088
-CMD ["npm", "run", "control-plane"]
-```
-Build and run it:
+If you have a server (DigitalOcean, AWS EC2, Hetzner, Oracle's free one, etc.), the repo
+already contains the whole install in **[deploy/oracle](deploy/oracle/README.md)**: all
+four services, Postgres, Redis, automatic HTTPS and nightly backups, from one script. It
+was written for Oracle Cloud and works on any Ubuntu server:
 ```bash
-docker build -t cavix-web .
-docker run -d -p 80:8088 \
+git clone <your repo> /opt/cavix && cd /opt/cavix/deploy/oracle && ./bootstrap.sh
+```
+
+**Just the website, in one container:**
+```bash
+docker build -f deploy/oracle/Dockerfile.node -t cavix-web .
+docker run -d --name cavix-web -p 127.0.0.1:8088:8088 \
   -e CAVIX_SESSION_SECRET="a-long-random-string" \
   -e CAVIX_SECRET_KEY="another-long-random-string" \
-  -e CAVIX_LLM_PROVIDER="anthropic" \
-  -e CAVIX_LLM_MODEL="claude-sonnet-4-6" \
-  --name cavix-web cavix-web
+  -e DATABASE_URL="postgres://..." \
+  -e CAVIX_PUBLIC_URL="https://app.yourdomain.com" \
+  cavix-web node services/control-plane/src/main.ts
 ```
-The site is now on your server's IP on port 80. Point a domain at that IP and put it
-behind HTTPS with a reverse proxy (Caddy is the simplest — it gets you a free TLS
-certificate automatically):
+Then put it behind HTTPS with a reverse proxy. Caddy is the simplest; it gets you a free
+TLS certificate automatically:
 ```
 # Caddyfile
 app.yourdomain.com {
-    reverse_proxy localhost:80
+    reverse_proxy 127.0.0.1:8088
 }
 ```
 
-> **All four services on one box (full product, not just the site):** add a
-> `docker-compose.yml` with `postgres`, `redis`, `control-plane`, `edge`, and
-> `orchestrator`. A `docker-compose.yml` already exists for the Postgres+Redis part
-> (see [section 8a](#8-run-the-real-services)); add service blocks that run
-> `npm run control-plane`, `npm run orchestrator`, and the Go edge, all sharing the
-> `CAVIX_REDIS_HOST` and (in production) a `DATABASE_URL`.
-
 ---
 
-### Path C — Kubernetes / air‑gapped (enterprise self‑host)
+### Path C — Kubernetes / air-gapped (enterprise self-host)
 
 For customers who must run it **inside their own cluster** (including fully offline),
 Cavix already ships a **Helm chart** and **Terraform**. This is the enterprise path and
-is covered in **[section 11](#11-self-host--air-gapped-deployment)**. In short:
-```bash
-helm install cavix deploy/helm/cavix -n cavix --create-namespace \
-  --set image.registry=registry.internal/cavix
-```
-The chart runs all four services + Postgres/Redis and, with `airGapped=true`, enforces
-zero outbound internet. Hand this to a customer's platform team.
+is covered in **[section 11](#11-self-host--air-gapped-deployment)** and, step by step, in
+**[deploy/README.md](deploy/README.md)**. The chart runs the three services, and the model
+too when it is air‑gapped. The customer's platform team brings Postgres, Redis, and one
+secret holding the passwords. With `airGapped=true` it enforces zero outbound internet.
 
 ---
 
@@ -1264,9 +1255,8 @@ PRs**, connect the other two services (all deployed the same way as Path A/B):
 >   (e.g. `https://cavix.onrender.com`).
 >
 > Now, for each review, the orchestrator fetches that org's key from the site
-> (cached ~60s) and uses it — no `CAVIX_LLM_API_KEY` env needed. If the site is
-> unreachable or the org hasn't set a key, it falls back to the env config, so a
-> review never hard‑fails. Keep the two services on the same private network in
+> (cached ~60s) and uses it — no `CAVIX_LLM_API_KEY` env needed. If the org has not
+> saved a key, Cavix says so on the pull request. Keep the two services on the same private network in
 > production (the endpoint returns the decrypted key over the shared‑secret channel).
 
 Now the loop is complete: **owner signs up on your site → adds their AI key → installs
@@ -1288,7 +1278,7 @@ the GitHub App → opens a PR → Cavix reviews it → the result appears in the
 
 ---
 
-### Going‑to‑production checklist
+### Going-to-production checklist
 
 Before you invite real org owners, tick these:
 
@@ -1298,15 +1288,13 @@ Before you invite real org owners, tick these:
       on a VPS use Caddy/Nginx). Login cookies should only travel over HTTPS.
 - [ ] **A real database (so data survives restarts)** — set **`DATABASE_URL`** to a
       Postgres and the control‑plane persists all accounts/reviews/settings to it
-      automatically (it snapshots state to a `cavix_state` table). The one‑click
-      blueprint (Path A0) wires a free Render Postgres for you. For an **unlimited free**
-      database, create one at **Neon** (neon.tech) or **Supabase** (supabase.com) and
-      paste its connection string as `DATABASE_URL` (use the `?sslmode=require` URL).
+      automatically (it snapshots state to a `cavix_state` table). Create a free one at
+      **Neon** (neon.tech) or **Supabase** (supabase.com) and paste its connection string.
       Without `DATABASE_URL` the store is in‑memory and clears on restart — fine for
       demos only. (The orchestrator, if you run it, still uses Redis for its queue.)
-- [ ] **Change/disable the demo login** — remove the `demo@cavix.dev` seed in
-      [services/control-plane/src/main.ts](services/control-plane/src/main.ts) for a real
-      deployment (it's there for trials).
+- [ ] **The demo login is off** — it is, automatically, as soon as `DATABASE_URL` is set or
+      you are on Render. Check that `demo@cavix.dev` cannot log in.
+- [ ] **Your team joined by invite** — Team page → **Create invite link**.
 - [ ] **BYOK works** — log in, go to **AI & BYOK**, paste a real key, and confirm reviews
       run. The key should show only as a fingerprint afterward.
 - [ ] **GitHub App live** (if reviewing real PRs) — webhook delivering, check runs
@@ -1320,7 +1308,7 @@ Before you invite real org owners, tick these:
 
 ---
 
-## 8E. Run the business — founder & core‑team controls
+## 8E. Run the business — founder & core-team controls
 
 This is the **operator's manual**: how you (the founder) and your core team control the
 whole product — who has power, how trials work, how many reviews each tier gets, and how
@@ -1356,6 +1344,9 @@ $env:CAVIX_ADMIN_EMAILS = "you@cavix.dev,@your-github-login,cofounder@cavix.dev"
 - **Security:** the check happens on the **server** for every admin request, not just
   hidden in the UI, so someone who isn't listed **cannot** call the admin API even if
   they try. Non‑admins get a `403 forbidden` (verified by tests).
+- **Sign in with GitHub for this.** Cavix does not check that an email belongs to whoever
+  typed it, so once GitHub sign‑in is configured, an address on this list can only be
+  used through GitHub.
 
 > ### If you set your email and the console still doesn't appear
 >
@@ -1378,9 +1369,7 @@ $env:CAVIX_ADMIN_EMAILS = "you@cavix.dev,@your-github-login,cofounder@cavix.dev"
 > CAVIX_ADMIN_EMAILS = @your-github-login
 > ```
 >
-> A login is stable; an email is not. Do **not** try to fix it by re‑authorizing to get
-> your real address — accounts are keyed by email, so a changed email creates a **second
-> account with a fresh workspace** rather than updating the one you have been using.
+> A login is stable; an email is not.
 >
 > The control‑plane also logs a warning at sign‑in whenever it falls back to the noreply
 > address, naming both the stored email and the `@login` to use instead.
@@ -1398,13 +1387,16 @@ page by that org's own owner/admin):
 
 | Role | Can do |
 |------|--------|
-| **owner** | Everything in their org: billing, BYOK, settings, connect repos, manage members, change roles |
-| **admin** | Same as owner except (by convention) not billing ownership |
-| **reviewer** | Use the dashboard, accept/reject findings |
+| **owner** | Everything in their org: BYOK, settings, repositories, members, and who else is an owner |
+| **admin** | The same, except making or changing owners |
+| **reviewer** | Use the dashboard, accept/reject findings. This is what an invite link gives |
 | **member** | View the dashboard |
 
 The **first person to sign up** for an organization automatically becomes its **owner**.
-Owners/admins can promote or demote teammates; a `403` is returned if a mere member tries.
+Everybody else joins with the **invite link** from the Team page. It works for 14 days, and
+creating a new one switches the old one off. Owners/admins can promote, demote or remove
+teammates, and it takes effect on that person's next click. A workspace always keeps at
+least one owner.
 
 ---
 
@@ -1498,15 +1490,18 @@ repos). This is your default top‑of‑funnel.
 
 **Option 2 — A time‑boxed paid trial (the classic "14‑day trial").**
 1. Ask the prospect to sign up (creates their org, e.g. `acme`).
-2. You log into the **Admin console**, find `acme`, click **Start 14‑day trial**.
+2. You log into the **Admin console**, find `acme`, click **Trial…** and enter `14`.
 3. For 14 days they get **paid‑tier limits and features**; it auto‑expires back to free.
 
 **Option 3 — A custom pilot (specific limit).** In the Admin console, set their **tier**
 to paid and use **Set limit** to grant exactly what you agreed (e.g. 500/day) for a named
 pilot. Clear the override or flip them back to free when the pilot ends.
 
-To **end** any trial early, open the org in the Admin console and suspend it, drop it to
-free, or clear its limit.
+To **end** any trial early, click **Trial…** and enter `0`.
+
+> **When a trial ends**, the workspace drops to the free tier's limits (25 reviews a day, 10
+> per pull request) and cannot switch on any **new** private repository. Private ones already
+> on keep being reviewed within those limits.
 
 ---
 
@@ -1618,7 +1613,7 @@ so costs can be tracked.
 To switch which AI you use, you change one slot:
 ```powershell
 $env:CAVIX_LLM_PROVIDER = "anthropic"        # the AI vendor ("anthropic", "selfhosted", etc.)
-$env:CAVIX_LLM_MODEL = "claude-opus-4-8"      # which model (smartest Claude)
+$env:CAVIX_LLM_MODEL = "claude-opus-5"      # which model (smartest Claude)
 $env:CAVIX_LLM_API_KEY = "sk-..."             # your key from that vendor
 ```
 
@@ -1634,17 +1629,20 @@ Key slots at a glance:
 | `CAVIX_BOT_HANDLE` | edge | The `@mention` name (e.g. `cavixcode`) |
 | `CAVIX_APP_ID` | orchestrator | Your GitHub App's ID number (production login) |
 | `CAVIX_APP_PRIVATE_KEY` | orchestrator | Your GitHub App's private key file contents (production login) |
-| `CAVIX_REDIS_ADDR` / `_HOST` / `_PORT` | edge / orchestrator | Where the job queue lives (optional — omit for built‑in) |
-| `CAVIX_REDIS_URL` | orchestrator | **Managed Redis in one line**, e.g. `rediss://default:PASSWORD@host:6380`. Sets host, port, username, password, and TLS all at once (use this for Redis Cloud / Upstash / Render Key Value). |
+| `CAVIX_REDIS_ADDR`, or `_HOST` + `_PORT` | edge + orchestrator | Where the job queue lives, without a password. Both services accept either spelling |
+| `CAVIX_REDIS_URL` | edge + orchestrator | **Managed Redis in one line**, e.g. `rediss://default:PASSWORD@host:6380`. Sets host, port, username, password, and TLS all at once (use this for Redis Cloud / Upstash / Render Key Value). |
 | `CAVIX_REDIS_PASSWORD` / `_USERNAME` / `_TLS` | orchestrator | Redis auth + TLS as separate vars (alternative to the URL). `_TLS=true` for `rediss`. |
 | `CAVIX_GITHUB_TOKEN` | orchestrator | A personal GitHub token — developer/testing only |
 | `ANTHROPIC_API_KEY` / `CAVIX_LLM_API_KEY` | gateway | Your AI key |
 | `CAVIX_LLM_MODEL` | gateway | Which AI model |
-| `CAVIX_SANDBOX_BACKEND` | orchestrator | Where code runs safely: `local`, `docker`, or `cloudflare` |
+| `CAVIX_SANDBOX_BACKEND` | orchestrator | Where code runs safely: `docker` (default) or `local` |
+| `CAVIX_REVIEW_CONCURRENCY` | orchestrator | Pull requests reviewed at once (default `3`). Use `1` on a server with 1GB of memory or less |
 | `CAVIX_VERIFY` | orchestrator | `off` = post findings without reproducing them first. Default **on**: every high‑signal finding is reproduced in a sealed sandbox before it is posted, and anything that fails to reproduce is dropped. This is a **deployment kill‑switch**; each org's own toggle lives in Review settings and can only narrow it. |
 | `CAVIX_SUMMARY_IN_DESCRIPTION` | orchestrator | `off` = keep the summary in the review comment. Default **on**: the summary + walkthrough are written into the PR description, below whatever the author wrote. Per‑org override lives in Review settings. |
 | `CAVIX_PRICE_PER_SEAT` | control‑plane | Per‑seat price used for the Admin console's **estimated** MRR (default `12`). Not billing — connect Stripe for that. |
-| `CAVIX_AIRGAPPED` | gateway | `true` = fully offline; only the in‑house AI is reachable |
+| `CAVIX_AIRGAPPED` | control‑plane + orchestrator | `true` = fully offline; only the in‑house AI, the dashboard and the code hosts you name are reachable |
+| `CAVIX_SELFHOSTED_URL` | control‑plane + orchestrator | Your own model server's address (OpenAI‑compatible). Required when air‑gapped |
+| `CAVIX_EGRESS_ALLOW` | control‑plane + orchestrator | Extra hosts an air‑gapped install may reach, comma‑separated |
 | `CAVIX_CONTROL_PLANE_PORT` | control‑plane | Dashboard web port (default 8088) |
 | `CAVIX_FREE_REVIEWS_PER_DAY` | control‑plane | Daily review limit for the free tier |
 | `CAVIX_PAID_REVIEWS_PER_DAY` | control‑plane | Daily review limit for the paid tier |
@@ -1667,7 +1665,7 @@ Key slots at a glance:
 
 ---
 
-## 11. Self‑host & air‑gapped deployment
+## 11. Self-host & air-gapped deployment
 
 Cavix is built to run **inside your own company's servers**, including **fully
 offline** ("air‑gapped" = no internet at all). This section is for an IT person —
@@ -1675,24 +1673,18 @@ if you're not technical, hand it to your IT team; the concepts are explained so 
 can follow along. Two installer assets are provided: a **Helm chart** and
 **Terraform** (industry‑standard tools for setting up servers).
 
-### Quick install (a normal, internet‑connected cluster)
-```bash
-helm lint deploy/helm/cavix
-helm install cavix deploy/helm/cavix -n cavix --create-namespace \
-  --set airGapped=false --set image.registry=registry.internal/cavix
-```
+The full steps are in **[deploy/README.md](deploy/README.md)**. In short:
 
-### Fully offline (air‑gapped) install
-1. Copy + digitally sign the software images into your own private image store:
-   ```bash
-   COSIGN_PASSWORD=… deploy/sign-images.sh registry.internal/cavix 0.3.0 cosign.key
-   ```
-2. Install with Terraform (creates the space, the license, and the release):
-   ```bash
-   cd deploy/terraform
-   terraform apply -var air_gapped=true -var license_file=./cavix-license.json \
-     -var image_registry=registry.internal/cavix
-   ```
+1. Build the images and push them to your own registry.
+2. Create one secret with the database address, the Redis address and four random strings.
+3. Install the chart:
+```bash
+helm install cavix deploy/helm/cavix -n cavix \
+  --set image.registry=registry.internal/cavix \
+  --set ingress.enabled=true --set ingress.host=cavix.company.com
+```
+Air‑gapped is the default; add `--set airGapped=false` for a cluster that may use cloud AI.
+You bring Postgres and Redis. `deploy/terraform` does steps 2 and 3 together.
 
 ### Prove nothing leaves the building
 With offline mode on, the installer sets up a strict "no outbound internet" rule and
@@ -1721,6 +1713,11 @@ and [deploy/README.md](deploy/README.md).
 
 Built and tested (see `packages/governance`, `packages/license`,
 `packages/zero-retention`, `packages/policy`, `packages/legacy`):
+
+> **Which of these you can switch on today.** The rules engine, roles, zero‑retention and the
+> legacy‑language rules run in the product. Company sign‑in, SCIM, the audit log and
+> licences are finished, tested **libraries that the website does not use yet**: there is no
+> screen to configure them. Say "built, integrated on request" rather than "included".
 
 - **Company sign‑in (SSO / SAML 2.0)** — employees log in with your company's
   existing login, with proper security checks.
@@ -1876,15 +1873,16 @@ So you can speak accurately to technical buyers:
   fresh‑vs‑incremental review logic, the `.cavix.yaml` settings loader — all tested.
   The Go front‑door service, the code maps, the security scanners, the merging/voting,
   the **sandbox + proof engine (it really runs code and checks the results)**, the
-  fix‑request safety gate, the history math, the learning, the enterprise security
-  (sign‑in, licenses, audit log), the zero‑retention purge, the offline guard, and all
-  the platform connectors.
+  fix‑request safety gate, the history math, the learning, the zero‑retention purge, the
+  offline guard, and all the platform connectors.
+- **Real, tested, and not yet connected to the website:** company sign‑in (SAML), SCIM, the
+  audit log and licence checks.
 - **Behind a fake in tests/demos (real code path, fake edge):** GitHub and the AI are
   reached through "sockets" so the demos run with no key or internet. Change one
   setting to use a real AI and a real token.
-- **Authored, validated, not run here:** the server installer files (Helm, Terraform),
-  the signing script, and the editor plugins — production‑grade, validated by their own
-  tools.
+- **Authored, validated, not run here:** the server installer files (Helm, Terraform), the
+  signing script and the VS Code extension — checked by their own tools, not yet run on a
+  live cluster. The JetBrains plugin is a descriptor with no code behind it.
 - **Simplified where a full build would be heavy:** the language readers are
   approximate (a full‑strength version slots into the same socket); the in‑memory data
   stores mirror the real database layouts they map to in production.
@@ -1904,8 +1902,9 @@ and no internet. You only need keys to review real PRs with a real AI. See
 Bring your own key; it's not tied to any one vendor. In offline mode it uses an
 in‑house AI and makes zero outbound calls.
 
-**Will it spam my PRs?** No — that's the whole point. It posts a finding only when it
-can prove it, and hides anything it can't recreate.
+**Will it spam my PRs?** No — that's the whole point. Findings the sandbox disproves are
+dropped, minor ones are folded away, and only the ones it reproduced are marked
+**Verified**.
 
 **Can it merge code on its own?** No. It can open fix requests, but always as drafts
 labeled "needs human approval." There is deliberately no auto‑merge.

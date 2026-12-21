@@ -20,11 +20,13 @@ calls**, and how to independently verify it.
                        ⛔  no arrow crosses the namespace boundary to the internet
 ```
 
-Every box is a pod in the `cavix` namespace. The only LLM is `cavix-model`
-(a self-hosted open model with an OpenAI-compatible API). Source code is cloned
-into an ephemeral sandbox, analyzed, sent **only** to the in-cluster model, and
-purged. The SCM is the customer's own in-cluster server (GitLab/Bitbucket DC/
-Azure DevOps Server) or a mirror.
+Every box is a pod in the `cavix` namespace, except your code host. The only LLM is `cavix-model`
+(a self-hosted open model with an OpenAI-compatible API). Changed files are read from
+your code host, analyzed, sent **only** to the in-cluster model, run in an ephemeral
+sandbox, and purged. The SCM is the customer's own server (GitHub Enterprise, GitLab,
+Bitbucket Data Center or Azure DevOps Server). If it runs outside the cluster, its address
+is named in `scm.egressCidrs` and becomes the one permitted exit, from the orchestrator pod
+only. The chart refuses a `/0` there.
 
 ## Two independent layers enforce "no egress"
 
@@ -33,15 +35,15 @@ Azure DevOps Server) or a mirror.
    (model, Postgres, Redis, peers). **No rule references `0.0.0.0/0`.** A packet
    to the internet is dropped by the CNI before it leaves the node.
 
-2. **Application — gateway EgressGuard**: every outbound `fetch` in Cavix goes
-   through `createGuardedFetch(allowlist)`. In air-gapped mode the allowlist
-   contains only the in-cluster model host (plus loopback / `*.svc`). Any other
-   host throws `EgressBlockedError` — even a mis-configured URL or a compromised
-   dependency cannot exfiltrate. (Unit-proven in
-   `packages/gateway/test/airgap.test.ts`.)
+2. **Application — the egress guard**: with `CAVIX_AIRGAPPED=true` (which the chart sets)
+   both Node services replace the global `fetch` as they start. It reaches the model, the
+   dashboard, and the code hosts named in the configuration, plus loopback and `*.svc`. Any
+   other host throws `EgressBlockedError`, on every redirect hop too. The list is printed in
+   the log at startup. (Proven in `packages/gateway/test/airgap.test.ts`.)
 
-Defense in depth: layer 1 stops the packet; layer 2 stops the call from ever
-being made. Either alone is sufficient; together they are belt-and-suspenders.
+Defense in depth: layer 1 stops the packet; layer 2 stops the call from ever being made,
+and says so in a log you can read. Layer 2 covers this application's own requests. A
+dependency that opened a raw socket would go around it, which is why layer 1 is not optional.
 
 ## Prove it
 
@@ -61,14 +63,14 @@ kubectl -n cavix exec deploy/cavix-orchestrator -- \
 #    → ok
 
 # 4. The application guard refuses cloud hosts even if the policy were absent.
-npm test -w @cavix/gateway   # airgap.test.ts: cloud hosts throw, model reached
+node --test "packages/gateway/test/*.test.ts"   # airgap.test.ts: cloud hosts throw, model reached
 ```
 
 ## Licensing & updates (no phone-home)
 
-The license is an **offline Ed25519-signed** file (`@cavix/license`); verification
-is pure crypto with the vendor public key shipped in the image — no activation
-call. Image signatures (cosign keypair) are verified offline at admission. Model
+There is no activation call and no telemetry. A license can be issued as an **offline
+Ed25519-signed** file and verified with pure crypto (`@cavix/license`); the running services
+do not require one. Image signatures (cosign keypair) are verified offline at admission. Model
 weights and image updates arrive via the customer's registry mirror.
 
 ## What is persisted

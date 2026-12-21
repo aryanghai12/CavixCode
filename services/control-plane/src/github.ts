@@ -29,13 +29,13 @@ export function githubConfig(): GitHubConfig {
   return {
     // ONE GitHub App powers both sign-in (OAuth) and bot installs. Prefer the unified
     // CAVIX_GITHUB_CLIENT_ID/SECRET; fall back to the older OAuth-specific names.
-    clientId: process.env.CAVIX_GITHUB_CLIENT_ID ?? process.env.CAVIX_GITHUB_OAUTH_CLIENT_ID ?? "",
-    clientSecret: process.env.CAVIX_GITHUB_CLIENT_SECRET ?? process.env.CAVIX_GITHUB_OAUTH_CLIENT_SECRET ?? "",
-    scopes: process.env.CAVIX_GITHUB_OAUTH_SCOPES ?? "read:org,user:email,repo",
+    clientId: process.env.CAVIX_GITHUB_CLIENT_ID || process.env.CAVIX_GITHUB_OAUTH_CLIENT_ID || "",
+    clientSecret: process.env.CAVIX_GITHUB_CLIENT_SECRET || process.env.CAVIX_GITHUB_OAUTH_CLIENT_SECRET || "",
+    scopes: process.env.CAVIX_GITHUB_OAUTH_SCOPES || "read:org,user:email,repo",
     // Auto-detect the public URL on managed hosts (Render sets RENDER_EXTERNAL_URL),
     // so the OAuth redirect_uri is correct with no manual config.
-    publicUrl: (process.env.CAVIX_PUBLIC_URL ?? process.env.RENDER_EXTERNAL_URL ?? "").replace(/\/$/, ""),
-    appSlug: process.env.CAVIX_GITHUB_APP_SLUG ?? "cavix",
+    publicUrl: (process.env.CAVIX_PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, ""),
+    appSlug: process.env.CAVIX_GITHUB_APP_SLUG || "cavix",
   };
 }
 
@@ -59,7 +59,7 @@ export function demoEnabled(): boolean {
 export function secureCookies(): boolean {
   if (process.env.CAVIX_SECURE_COOKIES === "true") return true;
   if (process.env.CAVIX_SECURE_COOKIES === "false") return false;
-  return (process.env.CAVIX_PUBLIC_URL ?? process.env.RENDER_EXTERNAL_URL ?? "").startsWith("https");
+  return (process.env.CAVIX_PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").startsWith("https");
 }
 
 export function newState(): string {

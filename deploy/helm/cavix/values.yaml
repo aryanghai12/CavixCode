@@ -1,62 +1,125 @@
-# Cavix Helm values. Defaults are SECURE and AIR-GAP-READY: egress is denied,
-# the model runs in-cluster, and pods are hardened (non-root, read-only rootfs).
+# Cavix Helm values. Defaults are AIR-GAPPED and hardened: egress is denied, the
+# model runs in-cluster, and pods are non-root with a read-only root filesystem.
+#
+# What this chart does NOT create, because every cluster already has its own way
+# of doing it: Postgres, Redis, and the secret below.
 
-# When true: no component may make outbound calls; the LLM is the in-cluster
-# self-hosted model only. This drives the deny-all-egress NetworkPolicy and the
-# orchestrator's gateway mode.
+# When true: no component may make outbound calls, and the only model is the
+# in-cluster one. This renders the deny-all-egress NetworkPolicy AND switches on
+# the application's own egress guard (CAVIX_AIRGAPPED).
 airGapped: true
 
 image:
-  # Point at your private/offline registry. Images are cosign-signed (see
-  # deploy/sign-images.sh); enforce signatures with a Kyverno/Sigstore policy.
+  # Your private registry. Images are cosign-signed (see deploy/sign-images.sh);
+  # enforce signatures with a Kyverno or Sigstore admission policy.
   registry: registry.internal/cavix
   tag: "0.3.0"
   pullPolicy: IfNotPresent
+  # Leave empty when the registry needs no credentials.
   pullSecret: cavix-registry
 
-# Self-hosted open model served with an OpenAI-compatible API (vLLM/Ollama/TGI).
+# A Secret YOU create in the release namespace before installing. README.md has
+# the one command that does it. Keys marked * are required.
+#
+#   DATABASE_URL            * postgres://user:password@host:5432/cavix
+#   CAVIX_REDIS_URL         * redis://:password@host:6379
+#   CAVIX_SESSION_SECRET    * signs login cookies
+#   CAVIX_SECRET_KEY        * encrypts stored keys. Never change it afterwards.
+#   CAVIX_INTERNAL_TOKEN    * shared by the three services
+#   CAVIX_WEBHOOK_SECRET    * the GitHub App's webhook secret (any value if unused)
+#   CAVIX_ADMIN_EMAILS        who gets the admin console: emails or @github-logins
+#   CAVIX_APP_ID, CAVIX_APP_PRIVATE_KEY                    the GitHub App
+#   CAVIX_GITHUB_CLIENT_ID, CAVIX_GITHUB_CLIENT_SECRET     sign in with GitHub
+#   CAVIX_GITLAB_WEBHOOK_SECRET, CAVIX_BITBUCKET_WEBHOOK_SECRET, CAVIX_AZURE_WEBHOOK_SECRET
+#   CAVIX_LOCAL_MODEL_TOKEN   if the in-cluster model asks for one
+secretName: cavix-secrets
+
+# The address people open, e.g. https://cavix.bank.local. Sign-in redirects and
+# invite links are built from it.
+publicUrl: ""
+
+# The self-hosted open model, behind an OpenAI-compatible API (vLLM, Ollama, TGI).
 model:
+  # False when you already run one: set `url` to it.
   enabled: true
-  image: registry.internal/cavix/model-runtime
+  url: ""
+  # Defaults to <image.registry>/model-runtime:<image.tag>.
+  image: ""
   servedModel: "llama-3.1-70b-instruct"
   service: cavix-model
   port: 8000
+  # The user the image runs as. It must not be root.
+  runAsUser: 1000
   resources:
     requests: { cpu: "4", memory: 24Gi }
     limits: { cpu: "8", memory: 48Gi, nvidia.com/gpu: 1 }
 
 orchestrator:
+  # Reviews are spread over the replicas through Redis.
   replicas: 2
+  # Pull requests reviewed at once by EACH replica.
+  concurrency: 3
+  healthPort: 8080
   resources:
     requests: { cpu: "500m", memory: 512Mi }
     limits: { cpu: "2", memory: 2Gi }
 
 controlPlane:
-  replicas: 2
+  # One, and there is no setting for more. It keeps the workspace in memory and
+  # saves it to Postgres as a whole, so two of them overwrite each other's work.
   port: 8088
   resources:
     requests: { cpu: "250m", memory: 256Mi }
     limits: { cpu: "1", memory: 1Gi }
 
-# Stage 2/10 sandbox backend: gvisor/firecracker (self-host) or docker.
+edge:
+  replicas: 1
+  port: 8080
+  resources:
+    requests: { cpu: "50m", memory: 32Mi }
+    limits: { cpu: "500m", memory: 128Mi }
+
+# Where the tests that prove a finding run: inside the orchestrator pod, which
+# itself runs under gVisor. Set runtimeClassName to "" on a cluster without the
+# gvisor RuntimeClass. Code from the pull requests being reviewed then has only
+# the container between it and the node, so do that for repositories you trust.
 sandbox:
-  backend: gvisor
+  backend: local
   runtimeClassName: gvisor
 
 postgres:
-  host: cavix-postgres
   port: 5432
+  # True if your Postgres speaks TLS.
+  ssl: false
 redis:
-  host: cavix-redis
   port: 6379
 
-# License (offline Ed25519). The vendor public key ships in the image; the signed
-# license file is mounted from this secret.
+# Code hosts INSIDE your network. An air-gapped install reaches these and
+# nothing else; leave a URL empty and that host is off.
+scm:
+  githubApiUrl: ""         # https://github.bank.local/api/v3
+  gitlabUrl: ""            # https://gitlab.bank.local
+  bitbucketServerUrl: ""   # https://bitbucket.bank.local
+  azureUrl: ""             # https://tfs.bank.local/tfs
+  # The addresses those names resolve to, for the NetworkPolicy, which only
+  # understands addresses: ["10.20.0.15/32"]. Required with airGapped when the
+  # host runs outside this cluster.
+  egressCidrs: []
+  ports: [443]
+
+ingress:
+  enabled: false
+  className: nginx
+  host: ""
+  tlsSecretName: ""
+  annotations: {}
+  # The namespace your ingress controller runs in. Only it may reach the pods.
+  controllerNamespace: ingress-nginx
+
+# An offline licence file, mounted read-only at /etc/cavix/license when present.
 license:
   secretName: cavix-license
 
-# Pod hardening applied to every workload.
 podSecurity:
-  runAsNonRoot: true
   readOnlyRootFilesystem: true
   seccompProfile: RuntimeDefault

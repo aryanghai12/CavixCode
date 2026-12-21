@@ -172,6 +172,7 @@ services:
       # the note in .env.example before switching this to docker.
       CAVIX_SANDBOX_BACKEND: ${CAVIX_SANDBOX_BACKEND:-local}
       CAVIX_NARROW_REREVIEWS: ${CAVIX_NARROW_REREVIEWS:-false}
+      CAVIX_REVIEW_CONCURRENCY: ${CAVIX_REVIEW_CONCURRENCY:-3}
       CAVIX_LLM_PROVIDER: ${CAVIX_LLM_PROVIDER:-anthropic}
       CAVIX_LLM_MODEL: ${CAVIX_LLM_MODEL:-claude-opus-5}
       CAVIX_GITLAB_URL: ${CAVIX_GITLAB_URL}

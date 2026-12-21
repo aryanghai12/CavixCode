@@ -117,7 +117,7 @@
           // in a queue, is how they conclude the product is broken.
           toast(`Install requested${pending && pending !== "1" ? ` for ${pending}` : ""}. An owner of that organization has to approve it before Cavix can read anything.`);
         } else {
-          toast(account ? `Connected ${account}. Toggle the repositories you want reviewed.` : "Cavix installed. Toggle the repositories you want reviewed.");
+          toast(q.has("connected") && !account ? "Your repository choices on GitHub are up to date." : account ? `Connected ${account}. Toggle the repositories you want reviewed.` : "Cavix installed. Toggle the repositories you want reviewed.");
         }
       }, 400);
       go("repos", true);

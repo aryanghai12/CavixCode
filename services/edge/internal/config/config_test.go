@@ -69,3 +69,14 @@ func TestLoadRefusesAnUnreadableRedisURL(t *testing.T) {
 		t.Fatalf("valid URL not honoured: %+v %v", c, err)
 	}
 }
+
+// Both services have to be configurable with either spelling, or one writes to a
+// queue the other is not reading.
+func TestLoad_RedisHostAndPort(t *testing.T) {
+	t.Setenv("CAVIX_WEBHOOK_SECRET", "s")
+	t.Setenv("CAVIX_REDIS_HOST", "cavix-redis")
+	c, err := Load()
+	if err != nil || c.RedisAddr != "cavix-redis:6379" {
+		t.Fatalf("addr = %q, err = %v", c.RedisAddr, err)
+	}
+}
