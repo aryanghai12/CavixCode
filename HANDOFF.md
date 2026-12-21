@@ -39,7 +39,8 @@ npm run demo                npm run eval (F1 100%)  npm run airgap-demo  npm run
 
 ## The audit of December 2026
 
-Every file was read and probed. What a future session should know:
+The services, packages, deployment files and guides were read and probed; the
+stylesheets and planning documents were not. What a future session should know:
 
 - **Joining a workspace takes an invite** (`Invite` in `store.ts`). Its name is not a
   secret, and it used to be all that was needed.

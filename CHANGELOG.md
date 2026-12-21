@@ -5,10 +5,12 @@ All notable changes to Cavix are recorded here. Format loosely follows
 
 ## [Unreleased]
 
-### Fixed: a full audit of every file (December 2026)
+### Fixed: a full audit of the code (December 2026)
 
-Every file was read, and every claim the product makes was checked against what
-the code does. The ones that mattered most:
+The services, packages, deployment files and guides were read against each other,
+and what the product says was checked against what the code does. (Not covered line
+by line: the stylesheets, and the planning documents in `docs/` and the roadmap.)
+The ones that mattered most:
 
 **Reviews**
 - **Newer models rejected every request.** `temperature` is refused by current
